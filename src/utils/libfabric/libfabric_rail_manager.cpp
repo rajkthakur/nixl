@@ -410,6 +410,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     const std::vector<size_t> &remote_selected_endpoints,
     const std::unordered_map<size_t, std::vector<fi_addr_t>> &dest_addrs,
     uint16_t xfer_id,
+    bool remote_cq_data,
     std::function<void(nixl_status_t)> completion_callback,
     size_t &submitted_count_out,
     int desc_idx,
@@ -425,6 +426,14 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         NIXL_ERROR << "No rails selected for transfer";
         return NIXL_ERR_INVALID_PARAM;
     }
+
+    // A WRITE posted with FI_REMOTE_CQ_DATA gives the target a completion carrying xfer_id, which
+    // the target counts towards that transfer's notification. A WRITE without a notification is
+    // posted without it: no completion reaches the target, which then keeps no state for it.
+    const bool write_cq_data = (op_type == nixlLibfabricReq::WRITE) && remote_cq_data;
+    const uint64_t cq_data_flag = write_cq_data ? FI_REMOTE_CQ_DATA : 0;
+    const uint64_t imm_data =
+        write_cq_data ? NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id) : 0;
 
     // Determine striping strategy
     bool use_striping = usesStriping(transfer_size, selected_rails.size());
@@ -442,7 +451,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         // local rail count.
         const size_t remote_ep_id = remote_selected_endpoints[railSelectionIndex(
             base_offset, desc_idx, batch_write, remote_selected_endpoints.size())];
-        const uint64_t fi_flags = (batch_write && apply_fi_more) ? FI_MORE : 0;
+        const uint64_t fi_flags = ((batch_write && apply_fi_more) ? FI_MORE : 0) | cq_data_flag;
         NIXL_DEBUG << "rail " << rail_id << ", remote_ep_id " << remote_ep_id;
         // Allocate request
         nixlLibfabricReq *req = rails_[rail_id]->allocateDataRequest(op_type, xfer_id);
@@ -475,7 +484,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         if (rails_[rail_id]->isProgressThreadEnabled()) {
             // PT-owns-endpoint: enqueue for progress thread to post
             deferTransferRequest(op_type,
-                                 xfer_id,
+                                 imm_data,
                                  fi_flags,
                                  dest_addrs.at(rail_id)[remote_ep_id],
                                  device_id,
@@ -485,7 +494,6 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
             status = NIXL_SUCCESS;
         } else if (op_type == nixlLibfabricReq::WRITE) {
             // Direct post (PT OFF path)
-            uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
             if (write_batch) {
                 // Batched post: everything above (request pool) runs now, and the
                 // fi_writemsg calls of the FI_MORE group follow back to back under one lock.
@@ -554,7 +562,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
 
     } else {
         // Striping: distribute across multiple rails (no FI_MORE for striped transfers)
-        uint64_t fi_flags = 0;
+        const uint64_t fi_flags = cq_data_flag;
         size_t num_rails = selected_rails.size();
         size_t chunk_size = transfer_size / num_rails;
         size_t remainder = transfer_size % num_rails;
@@ -601,7 +609,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
             if (rails_[rail_id]->isProgressThreadEnabled()) {
                 // PT-owns-endpoint: enqueue for progress thread to post
                 deferTransferRequest(op_type,
-                                     xfer_id,
+                                     imm_data,
                                      fi_flags,
                                      dest_addrs.at(rail_id)[remote_ep_id],
                                      device_id,
@@ -610,7 +618,6 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
                                      req);
                 status = NIXL_SUCCESS;
             } else if (op_type == nixlLibfabricReq::WRITE) {
-                uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
                 status = rails_[rail_id]->postWrite(req->local_addr,
                                                     req->chunk_size,
                                                     fi_mr_desc(req->local_mr),
@@ -679,16 +686,13 @@ nixlLibfabricRailManager::discardWriteBatch(nixlLibfabricWriteBatch &batch) {
 
 void
 nixlLibfabricRailManager::deferTransferRequest(nixlLibfabricReq::OpType op_type,
-                                               uint16_t xfer_id,
+                                               uint64_t imm_data,
                                                uint64_t fi_flags,
                                                fi_addr_t dest_addr,
                                                int device_id,
                                                bool is_cuda_vram,
                                                size_t rail_id,
                                                nixlLibfabricReq *req) {
-    uint64_t imm_data = (op_type == nixlLibfabricReq::WRITE) ?
-        NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id) :
-        0;
     nixlLibfabricPostRequest pr{};
     pr.type = (op_type == nixlLibfabricReq::WRITE) ? nixlLibfabricPostRequest::WRITE :
                                                      nixlLibfabricPostRequest::READ;

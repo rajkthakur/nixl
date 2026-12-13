@@ -394,12 +394,12 @@ struct nixlLibfabricPostRequest {
     void *local_addr;
     size_t length;
     void *local_desc;
-    uint64_t immediate_data; // WRITE only
+    uint64_t immediate_data; // WRITE only; delivered only with FI_REMOTE_CQ_DATA in fi_flags
     fi_addr_t dest_addr;
     uint64_t remote_addr;
     uint64_t remote_key;
     nixlLibfabricReq *req;
-    uint64_t fi_flags;
+    uint64_t fi_flags; // Passed to fi_writemsg/fi_readmsg as is (FI_MORE, FI_REMOTE_CQ_DATA)
     int device_id; // CUDA device ordinal for cudaSetDevice in PT
     bool is_cuda_vram;
 };
@@ -499,7 +499,12 @@ public:
     nixl_status_t
     postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLibfabricReq *req);
 
-    /** Post RDMA write operation with immediate data */
+    /** Post RDMA write operation.
+     *
+     * @param fi_flags Passed to fi_writemsg as is. With FI_REMOTE_CQ_DATA the write delivers
+     *                 @p immediate_data in a completion on the target's CQ; without it
+     *                 @p immediate_data is not sent and the target gets no such completion.
+     */
     nixl_status_t
     postWrite(const void *local_buffer,
               size_t length,
@@ -511,7 +516,8 @@ public:
               nixlLibfabricReq *req,
               uint64_t fi_flags = 0);
 
-    /** Post a group of RDMA writes with immediate data, holding the endpoint lock once.
+    /** Post a group of RDMA writes, holding the endpoint lock once. Each write is posted with
+     * its own fi_flags, so only those with FI_REMOTE_CQ_DATA deliver their immediate data.
      *
      * Each fi_writemsg copies its WQE to the device's write-combined BAR, and the next locked
      * instruction on this core stalls until that copy has drained over PCIe. Releasing ep_mutex_
