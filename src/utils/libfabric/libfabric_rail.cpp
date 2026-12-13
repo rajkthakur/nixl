@@ -65,27 +65,32 @@ shmProviderSupportsRuntime(enum fi_hmem_iface runtime) {
 
 void
 nixlLibfabricProgressSignal::wake() {
-    if (sleeping_.load()) {
-        wakeAlways();
+    wakes_.fetch_add(1);
+    // Only the first caller to see the thread waiting notifies it; it is awake for the others
+    if (sleeping_.load() && sleeping_.exchange(false)) {
+        // Taking the mutex orders the notify after the thread started waiting
+        { const std::lock_guard<std::mutex> lock(mutex_); }
+        cv_.notify_one();
     }
 }
 
 void
-nixlLibfabricProgressSignal::wakeAlways() {
+nixlLibfabricProgressSignal::stop() {
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        wake_pending_ = true;
+        stopped_ = true;
     }
-    cv_.notify_one();
+    cv_.notify_all();
 }
 
-void
-nixlLibfabricProgressSignal::waitIdle(std::chrono::microseconds timeout) {
+bool
+nixlLibfabricProgressSignal::waitIdle(std::chrono::microseconds timeout, uint64_t seen) {
     std::unique_lock<std::mutex> lock(mutex_);
     sleeping_.store(true);
-    cv_.wait_for(lock, timeout, [this] { return wake_pending_ || inflight_.load() > 0; });
-    wake_pending_ = false;
-    sleeping_.store(false);
+    const bool ended =
+        cv_.wait_for(lock, timeout, [this, seen] { return stopped_ || wakes_.load() != seen; });
+    sleeping_.store(false, std::memory_order_relaxed);
+    return ended && !stopped_;
 }
 
 // RequestPool Base Class Implementation
@@ -1362,12 +1367,20 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
             NIXL_TRACE << "Send posted successfully"
                        << (attempt > 0 ? " after " + std::to_string(attempt + 1) + " attempts" :
                                          "");
+            // The progress thread reaps the send's completion and the peer's reply, if any
+            if (progress_signal_) {
+                progress_signal_->wake();
+            }
             return NIXL_SUCCESS;
         }
 
         if (ret == -FI_EAGAIN) {
             // Resource temporarily unavailable - retry indefinitely for all providers
             attempt++;
+            // With the progress thread on, only it drains the completions this retry waits for
+            if (attempt == 1 && progress_signal_) {
+                progress_signal_->wake();
+            }
 
             // Log every N attempts to avoid log spam
             if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {

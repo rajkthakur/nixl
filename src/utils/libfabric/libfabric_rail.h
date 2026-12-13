@@ -100,14 +100,16 @@ static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
 #pragma GCC diagnostic pop
 
 /**
- * @brief Paces the progress thread: counts the data requests in flight and lets the thread
- * wait when it has nothing to progress, until a post wakes it.
+ * @brief Paces the progress thread: tells it whether it is waiting for anything, and lets it
+ * sleep when it is not, until a post wakes it.
  *
- * A data request (WRITE/READ) is counted from its allocation, just before it is posted or
- * queued for the progress thread, until it is released on completion or on error. While any
- * is in flight the progress thread keeps polling, so a completion is not left in the CQ for a
- * sleep. With none in flight, waitIdle() waits up to pthrDelay, and wake() (called by
- * enqueuePost()) ends the wait, so a post does not wait out the delay either.
+ * Two counts keep the progress thread polling (busy()):
+ *  - data requests (WRITE/READ) in flight: counted from allocation, just before the request is
+ *    posted or queued for the progress thread, until its release on completion or on error;
+ *  - notifications awaiting the rest of their transfer (target side): the message, or part of
+ *    it, has arrived and some of its writes or fragments have not. The engine counts these.
+ * With neither, waitIdle() waits up to pthrDelay. wake() ends the wait: enqueuePost() and
+ * postSend() call it, so a post does not wait out the delay.
  *
  * One instance, owned by the rail manager, is shared by all rails. The pools count into it
  * only when the progress thread is enabled (nixlLibfabricRail::setProgressSignal()).
@@ -117,46 +119,79 @@ public:
     /** Count a data request that was allocated for a post */
     void
     dataRequestAllocated() {
-        inflight_.fetch_add(1);
+        inflight_.fetch_add(1, std::memory_order_relaxed);
     }
 
     /** Uncount a data request on its release (completion, error, or failed post) */
     void
     dataRequestReleased() {
-        inflight_.fetch_sub(1);
+        inflight_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    /** Count a notification whose message arrived before the rest of its transfer */
+    void
+    notificationAwaited() {
+        awaited_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /** Uncount it once it is complete */
+    void
+    notificationCompleted() {
+        awaited_.fetch_sub(1, std::memory_order_relaxed);
     }
 
     /** Data requests allocated and not yet released, on all rails */
     size_t
     inflight() const {
-        return inflight_.load();
+        return inflight_.load(std::memory_order_relaxed);
     }
 
-    /** Wake the progress thread if it waits in waitIdle(). Costs one atomic load otherwise. */
+    /** Whether a data request is in flight or a notification awaits the rest of its transfer */
+    bool
+    busy() const {
+        return inflight_.load(std::memory_order_relaxed) > 0 ||
+            awaited_.load(std::memory_order_relaxed) > 0;
+    }
+
+    /** Progress thread: the wake count to pass to waitIdle(), read before its last pass */
+    uint64_t
+    wakeCount() const {
+        return wakes_.load();
+    }
+
+    /**
+     * @brief Make the progress thread's current or next waitIdle() return, unless that wait
+     * read its wake count after this call. One atomic increment and one load unless the
+     * thread is waiting.
+     */
     void
     wake();
 
-    /** Wake the progress thread, also when it is just about to wait (shutdown) */
+    /** End waitIdle() now and make every later one return at once (shutdown) */
     void
-    wakeAlways();
+    stop();
 
     /**
-     * @brief Progress thread only: wait up to @p timeout. Returns early on wake() and when a
-     * data request is in flight, without waiting at all if one already is.
+     * @brief Progress thread only: wait up to @p timeout, or until wake() or stop() is called
+     * after wakeCount() returned @p seen. Does not wait if one already was.
+     * @return true if wake() ended the wait (work follows), false on timeout or stop()
      */
-    void
-    waitIdle(std::chrono::microseconds timeout);
+    bool
+    waitIdle(std::chrono::microseconds timeout, uint64_t seen);
 
 private:
-    // inflight_ and sleeping_ are seq_cst: a producer increments inflight_ (allocation) before
-    // it reads sleeping_ (wake()), and waitIdle() sets sleeping_ before it reads inflight_.
-    // So either the producer sees the thread waiting and notifies it, or the thread sees the
-    // request and does not wait.
+    // Read without ordering: a request is always counted before it is queued, and a stale
+    // count only makes the progress thread try to wait, which wakes_ then decides.
     alignas(64) std::atomic<size_t> inflight_{0};
+    std::atomic<size_t> awaited_{0};
+    // wakes_ and sleeping_ are seq_cst: wake() increments wakes_ before it reads sleeping_, and
+    // waitIdle() sets sleeping_ before it reads wakes_. So either wake() sees the thread
+    // waiting and notifies it, or the thread sees the new count and does not wait.
+    alignas(64) std::atomic<uint64_t> wakes_{0};
     alignas(64) std::atomic<bool> sleeping_{false};
     std::mutex mutex_;
     std::condition_variable cv_;
-    bool wake_pending_ = false; // guarded by mutex_
+    bool stopped_ = false; // guarded by mutex_
 };
 
 /** Thread-safe request pool with O(1) allocation/release */
@@ -654,7 +689,8 @@ public:
 
     /**
      * @brief Count this rail's data requests in @p signal and wake the progress thread through
-     * it on every enqueuePost(). Set before the first transfer, with the progress thread.
+     * it on every enqueuePost() and postSend(). Set before the first transfer, with the
+     * progress thread.
      */
     void
     setProgressSignal(nixlLibfabricProgressSignal *signal);
