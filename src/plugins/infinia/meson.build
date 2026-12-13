@@ -84,8 +84,9 @@ else
     infinia_compile_flags = [ '-UHAVE_CUDA' ]
 endif
 
-# Get Abseil dependencies
-absl_log_dep = dependency('absl_log', required: true)
+# absl_log_dep comes from the root meson.build, which picks the system Abseil or the
+# abseil-cpp subproject. A fresh dependency('absl_log') here could return a system
+# Abseil that the root meson.build set aside as too old.
 
 if 'INFINIA' in static_plugins
   infinia_backend_lib = static_library('INFINIA',

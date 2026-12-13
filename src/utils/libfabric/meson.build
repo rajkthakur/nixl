@@ -64,6 +64,14 @@ libfabric_utils_deps = [
 
 libfabric_utils_cpp_args = []
 
+# CUDA include paths and compile flags without the link arguments, for the code
+# that reaches CUDA through libfabric_cuda_loader.cpp (also used by the plugin).
+if cuda_dep.found()
+    libfabric_cuda_headers_dep = cuda_dep.partial_dependency(includes: true, compile_args: true)
+else
+    libfabric_cuda_headers_dep = dependency('', required: false)
+endif
+
 # Detect optional libfabric features at compile time to enable/disable
 # functionality based on the installed libfabric version
 if libfabric_dep.found()
@@ -83,7 +91,11 @@ if rocm_dep.found()
     libfabric_utils_deps += [rocm_dep]
     libfabric_utils_cpp_args += ['-DHAVE_CUDA']
 elif cuda_dep.found()
-    libfabric_utils_deps += [cuda_dep]
+    # CUDA headers only: libfabric_cuda_loader.cpp binds the CUDA driver and runtime
+    # with dlopen() at the first call, so the LIBFABRIC plugin has no DT_NEEDED entry
+    # for libcuda or libcudart and loads on hosts without the NVIDIA driver.
+    libfabric_utils_deps += [libfabric_cuda_headers_dep, dl_dep]
+    libfabric_utils_sources += ['libfabric_cuda_loader.cpp']
     libfabric_utils_cpp_args += ['-DHAVE_CUDA']
     # Both arms define HAVE_CUDA, and this marks a CUDA build for the translation unit
     # that calls the CUDA driver API (libfabric_cuda_dmabuf.cpp).

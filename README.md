@@ -175,6 +175,8 @@ Common build options:
 - `static_plugins`: Comma-separated list of plugins to build statically
 - `enable_plugins`: Comma-separated list of plugins to build (e.g. `-Denable_plugins=UCX,POSIX`). Cannot be used with `disable_plugins`.
 - `disable_plugins`: Comma-separated list of plugins to exclude (e.g. `-Ddisable_plugins=GDS`). Cannot be used with `enable_plugins`.
+- `python_bindings`: Build the Python bindings, which need pybind11 (default: enabled). `-Dpython_bindings=disabled` builds the C++ libraries and plugins without pybind11; `auto` builds the bindings only when pybind11 is found.
+- `etcd_inc_path`, `etcd_lib_path`: etcd-cpp-api install paths, used when pkg-config does not find `etcd-cpp-api`. Both the full build (`libetcd-cpp-api`) and a `-DBUILD_ETCD_CORE_ONLY=ON` build (`libetcd-cpp-api-core`) work.
 - `wheel_variant`: Override the suffix of the Python package name, `nixl_<variant>` (e.g. `-Dwheel_variant=rocm10_2` yields `nixl_rocm10_2`). Not needed for a normal build: left empty (the default), the build names the package itself, `nixl_cu13` for a CUDA build and `nixl_rocm<X>_<Y>` for a build with `rocm_path` set and no CUDA.
 
 #### Building for AMD ROCm

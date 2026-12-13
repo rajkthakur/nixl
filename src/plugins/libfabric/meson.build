@@ -47,7 +47,9 @@ if rocm_dep.found()
     libfabric_compile_flags += ['-DHAVE_CUDA']
     libfabric_gpu_abi_deps += [rocm_dep]
 elif cuda_dep.found()
-    libfabric_plugin_deps += [cuda_dep]
+    # Headers only: the plugin calls CUDA through the run-time bindings in
+    # src/utils/libfabric/libfabric_cuda_loader.cpp, not by linking libcuda/libcudart.
+    libfabric_plugin_deps += [libfabric_cuda_headers_dep]
     libfabric_compile_flags += ['-DHAVE_CUDA']
     libfabric_gpu_abi_deps += [cuda_dep]
 endif
