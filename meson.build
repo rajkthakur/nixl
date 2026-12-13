@@ -190,7 +190,11 @@ else
             section: 'Dependencies')
 endif
 
-# Search for Abseil dependencies in the system first
+# Search for Abseil dependencies in the system first.
+# src/core/sync.h calls absl::Mutex::lock()/unlock()/lock_shared()/unlock_shared(),
+# which first shipped in Abseil 20250814 (the release subprojects/abseil-cpp.wrap
+# pins). An older system Abseil cannot build NIXL, so it is not used.
+absl_min_version = '>=20250814'
 absl_base_dep = dependency('absl_base', required: false)
 absl_log_dep = dependency('absl_log', required: false)
 absl_log_initialize_dep = dependency('absl_log_initialize', required: false)
@@ -201,13 +205,28 @@ absl_strings_dep = dependency('absl_strings', required: false)
 absl_synchronization_dep = dependency('absl_synchronization', required: false)
 absl_time_dep = dependency('absl_time', required: false)
 
+# An older system Abseil (e.g. the one libgrpc++-dev pulls in on older distros,
+# with or without absl_log) is set aside for the subproject. Abseil puts its
+# symbols in an inline namespace (absl::lts_<date> for upstream releases, a
+# distro-chosen name such as absl::debian9 on Debian and Ubuntu), so the
+# subproject's copy and an older one that gRPC or etcd-cpp-api loads do not
+# bind to each other's symbols at runtime. Install Abseil >= 20250814 to use
+# one copy. A build from Abseil's master branch reports version "head" and is
+# taken as new enough.
+absl_system_too_old = false
 if absl_base_dep.found() and not absl_log_dep.found()
-  error('Your Abseil version is too old: found absl_base but missing support for absl_log. ' +
-        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
-        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
+  absl_system_too_old = true
+  warning('System Abseil ' + absl_base_dep.version() + ' has no absl_log; ' +
+          'NIXL needs Abseil ' + absl_min_version + '. Using the abseil-cpp subproject.')
+elif (absl_synchronization_dep.found() and absl_synchronization_dep.version() != 'head' and
+      not absl_synchronization_dep.version().version_compare(absl_min_version))
+  absl_system_too_old = true
+  warning('System Abseil ' + absl_synchronization_dep.version() + ' is older than ' +
+          absl_min_version + ' (absl::Mutex::lock()/lock_shared(), used by src/core/sync.h). ' +
+          'Using the abseil-cpp subproject.')
 endif
 
-if not (absl_log_dep.found() and
+if absl_system_too_old or not (absl_log_dep.found() and
         absl_log_initialize_dep.found() and
         absl_flat_hash_map_dep.found() and
         absl_status_dep.found() and
@@ -215,7 +234,9 @@ if not (absl_log_dep.found() and
         absl_strings_dep.found() and
         absl_synchronization_dep.found() and
         absl_time_dep.found())
-  message('System Abseil missing required components; using subproject fallback')
+  if not absl_system_too_old
+    message('System Abseil missing required components; using subproject fallback')
+  endif
   abseil_proj = subproject('abseil-cpp')
   absl_log_dep = abseil_proj.get_variable('absl_log_dep')
   absl_log_initialize_dep = absl_log_dep
@@ -227,8 +248,8 @@ if not (absl_log_dep.found() and
   absl_time_dep = abseil_proj.get_variable('absl_time_dep')
   summary({'Abseil source': 'subproject'}, section: 'Dependencies')
 else
-  message('Using system Abseil dependencies')
-  summary({'Abseil source': 'system'}, section: 'Dependencies')
+  message('Using system Abseil dependencies (' + absl_synchronization_dep.version() + ')')
+  summary({'Abseil source': 'system ' + absl_synchronization_dep.version()}, section: 'Dependencies')
 endif
 taskflow_proj = dependency('taskflow', fallback: ['taskflow', 'taskflow_dep'])
 
