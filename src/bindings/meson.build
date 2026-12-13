@@ -13,7 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-subdir('python')
+# The Python bindings need pybind11. -Dpython_bindings=disabled, or auto without
+# pybind11, builds the C++ libraries and plugins without them.
+pybind_dep = dependency('pybind11', required: get_option('python_bindings'))
+if pybind_dep.found()
+  subdir('python')
+elif get_option('build_cute') or get_option('build_nixl_ep_runtime')
+  error('build_cute and build_nixl_ep_runtime need the Python bindings: ' +
+        'install pybind11 and leave python_bindings enabled')
+else
+  message('Not building the Python bindings (python_bindings=' +
+          (get_option('python_bindings').disabled() ? 'disabled' : 'auto, pybind11 not found') + ')')
+endif
 
 if get_option('build_cute')
   subdir('cute')
