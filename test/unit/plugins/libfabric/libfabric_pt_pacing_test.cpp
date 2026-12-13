@@ -22,7 +22,10 @@
 //    delay (the post wakes the thread, and the thread does not sleep while it is in flight);
 //  - the notification of a write is delivered without waiting out the delay;
 //  - once idle, the thread sleeps again, also after a write failed with a CQ error, so
-//    pthrDelay still saves CPU.
+//    pthrDelay still saves CPU;
+//  - it polls while a write is in flight or a notification waits for its data, but not
+//    forever: a write that never completes or a notification whose data never arrives stops
+//    keeping it awake after the stall limit (100 ms).
 // The delay used here (200 ms) is far above any time the checks allow (50 ms), so a thread
 // that sleeps through work fails them.
 
@@ -50,6 +53,8 @@ static const string kAgent("PtPacingAgent");
 static const uint64_t kLongDelayUs = 200000; // 200 ms
 static const milliseconds kMaxLatency(50);
 static const seconds kDeadline(10);
+// Past NIXL_LIBFABRIC_PROGRESS_STALL_LIMIT (100 ms) in libfabric_backend.cpp
+static const milliseconds kPastStallLimit(150);
 
 extern "C" int
 __wrap_numa_max_node() {
@@ -145,23 +150,46 @@ public:
         engine_.reset();
     }
 
-    // Posts one WRITE of all descriptors and waits for it. Returns the transfer status, and
-    // the time from postXfer to completion and, with a notification, to its delivery.
+    // Prepares and posts one WRITE of all descriptors, with a notification unless @p notif is
+    // empty. Returns postXfer's status.
     nixl_status_t
-    write(const string &notif, microseconds &xfer_time, microseconds &notif_time) {
-        nixl_opt_b_args_t opt;
-        opt.hasNotif = !notif.empty();
-        opt.notifMsg = notif;
-        nixlBackendReqH *handle = nullptr;
-        if (engine_->prepXfer(NIXL_WRITE, src_, dst_, kAgent, handle, &opt) != NIXL_SUCCESS) {
+    post(const string &notif, nixlBackendReqH *&handle) {
+        opt_ = nixl_opt_b_args_t();
+        opt_.hasNotif = !notif.empty();
+        opt_.notifMsg = notif;
+        handle = nullptr;
+        if (engine_->prepXfer(NIXL_WRITE, src_, dst_, kAgent, handle, &opt_) != NIXL_SUCCESS) {
             return NIXL_ERR_BACKEND;
         }
         memset(buf_.data(), 0x5a, descs_ * desc_size_);
         memset(buf_.data() + descs_ * desc_size_, 0, descs_ * desc_size_);
+        return engine_->postXfer(NIXL_WRITE, src_, dst_, kAgent, handle, &opt_);
+    }
 
+    nixl_status_t
+    check(nixlBackendReqH *handle) {
+        return engine_->checkXfer(handle);
+    }
+
+    size_t
+    notifCount() {
+        notif_list_t notifs;
+        engine_->getNotifs(notifs);
+        return notifs.size();
+    }
+
+    // Posts one WRITE of all descriptors and waits for it. Returns the transfer status, and
+    // the time from postXfer to completion and, with a notification, to its delivery.
+    nixl_status_t
+    write(const string &notif, microseconds &xfer_time, microseconds &notif_time) {
+        nixlBackendReqH *handle = nullptr;
         const auto start = steady_clock::now();
         const auto deadline = start + kDeadline;
-        nixl_status_t status = engine_->postXfer(NIXL_WRITE, src_, dst_, kAgent, handle, &opt);
+        nixl_status_t status = post(notif, handle);
+        if (!handle) {
+            return status;
+        }
+        nixl_opt_b_args_t &opt = opt_;
         while (status == NIXL_IN_PROG && steady_clock::now() < deadline) {
             status = engine_->checkXfer(handle);
         }
@@ -212,7 +240,16 @@ private:
     nixlBackendMD *remote_md_ = nullptr;
     nixl_meta_dlist_t src_{DRAM_SEG};
     nixl_meta_dlist_t dst_{DRAM_SEG};
+    nixl_opt_b_args_t opt_;
 };
+
+// Process CPU time over @p window while this thread sleeps
+double
+cpuSecondsOver(milliseconds window) {
+    const double cpu0 = processCpuSeconds();
+    this_thread::sleep_for(window);
+    return processCpuSeconds() - cpu0;
+}
 
 // With no spin window the thread is in its idle wait whenever this thread posts, so every post
 // has to wake it, and the thread must not sleep while the write is in flight.
@@ -238,8 +275,9 @@ testPostWakesIdleThread() {
     return 0;
 }
 
-// Default spin window (pthrDelay): the write completes and its notification is delivered
-// without a sleep in between.
+// Default spin window (50 us here): the write completes and its notification is delivered
+// without a sleep in between. The notification is sent after the writes are queued, and its
+// send wakes the thread too.
 int
 testNotificationWithoutSleep() {
     const string name = "notification_without_sleep";
@@ -292,6 +330,86 @@ testIdleCpu(const string &name, long fail_write_index) {
     return 0;
 }
 
+// A write that never completes (and so never delivers its data to the notification that
+// arrived for it) keeps the thread polling, but only up to the stall limit: then pthrDelay
+// saves CPU again.
+int
+testStalledWrite() {
+    const string name = "stalled_write";
+    cout << "--- " << name << endl;
+    Fixture f(1000, "", 1, 4096);
+    mock_loopback_arm(-1, 0);
+    mock_loopback_lose_write(0, true);
+    nixlBackendReqH *handle = nullptr;
+    const auto start = steady_clock::now();
+    const nixl_status_t status = f.post("stalled", handle);
+    if (status != NIXL_IN_PROG) {
+        return fail(name, "postXfer returned " + to_string(status));
+    }
+    const milliseconds busy_window(50);
+    const double busy_cpu = cpuSecondsOver(busy_window);
+    this_thread::sleep_until(start + kPastStallLimit);
+    const milliseconds idle_window(300);
+    const double idle_cpu = cpuSecondsOver(idle_window);
+    const nixl_status_t check = f.check(handle);
+    cout << "process CPU " << busy_cpu * 1e3 << " ms over the first " << busy_window.count()
+         << " ms, " << idle_cpu * 1e3 << " ms over " << idle_window.count()
+         << " ms past the stall limit; checkXfer=" << check << endl;
+    if (check != NIXL_IN_PROG) {
+        return fail(name, "the lost write completed");
+    }
+    if (busy_cpu < 0.5 * duration<double>(busy_window).count()) {
+        return fail(name, "the progress thread does not poll while a write is in flight");
+    }
+    if (idle_cpu > 0.2 * duration<double>(idle_window).count()) {
+        return fail(name, "the progress thread polls past the stall limit");
+    }
+    // The handle is not released: its write is still in flight
+    cout << "PASS " << name << endl;
+    return 0;
+}
+
+// Target side: a notification that arrived before its write keeps the thread polling after the
+// initiator's side is done (nothing is in flight), until the stall limit.
+int
+testAwaitedNotification() {
+    const string name = "awaited_notification";
+    cout << "--- " << name << endl;
+    Fixture f(kLongDelayUs, "", 1, 4096);
+    mock_loopback_arm(-1, 0);
+    mock_loopback_lose_write(0, false);
+    nixlBackendReqH *handle = nullptr;
+    const auto start = steady_clock::now();
+    nixl_status_t status = f.post("awaited", handle);
+    while (status == NIXL_IN_PROG && steady_clock::now() < start + kDeadline) {
+        status = f.check(handle);
+    }
+    if (status != NIXL_SUCCESS) {
+        return fail(name, "write failed: " + to_string(status));
+    }
+    this_thread::sleep_for(milliseconds(5)); // past the spin window
+    const milliseconds busy_window(50);
+    const double busy_cpu = cpuSecondsOver(busy_window);
+    this_thread::sleep_until(start + kPastStallLimit);
+    const milliseconds idle_window(300);
+    const double idle_cpu = cpuSecondsOver(idle_window);
+    const size_t notifs = f.notifCount();
+    cout << "process CPU " << busy_cpu * 1e3 << " ms over " << busy_window.count()
+         << " ms after the write, " << idle_cpu * 1e3 << " ms over " << idle_window.count()
+         << " ms past the stall limit; notifications=" << notifs << endl;
+    if (notifs != 0) {
+        return fail(name, "a notification without its data was delivered");
+    }
+    if (busy_cpu < 0.5 * duration<double>(busy_window).count()) {
+        return fail(name, "the progress thread does not poll for an awaited notification");
+    }
+    if (idle_cpu > 0.1 * duration<double>(idle_window).count()) {
+        return fail(name, "the progress thread polls past the stall limit");
+    }
+    cout << "PASS " << name << endl;
+    return 0;
+}
+
 } // namespace
 
 int
@@ -304,6 +422,8 @@ main() {
     failures += testIdleCpu("idle_cpu", -1);
     // A write that fails with a CQ error must leave the in-flight count too
     failures += testIdleCpu("idle_cpu_after_cq_error", 3);
+    failures += testStalledWrite();
+    failures += testAwaitedNotification();
     if (failures) {
         cerr << failures << " case(s) failed" << endl;
         return 1;
