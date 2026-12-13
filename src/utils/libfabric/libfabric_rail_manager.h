@@ -233,6 +233,10 @@ public:
      * @param remote_selected_endpoints Selected remote endpoints, where remote keys are registered
      * @param dest_addrs Destination addresses for each rail
      * @param xfer_id Transfer ID for tracking
+     * @param remote_cq_data WRITE only: post with FI_REMOTE_CQ_DATA and xfer_id as immediate
+     *        data, so the target counts the write towards the transfer's notification. Pass
+     *        false for a WRITE without a notification: the target then gets no completion and
+     *        keeps no state for it. Ignored for READ.
      * @param completion_callback Callback for completion notification
      * @param submitted_count_out Number of requests successfully submitted
      * @param desc_idx Index of current descriptor within the transfer
@@ -261,6 +265,7 @@ public:
                              const std::vector<size_t> &remote_selected_endpoints,
                              const std::unordered_map<size_t, std::vector<fi_addr_t>> &dest_addrs,
                              uint16_t xfer_id,
+                             bool remote_cq_data,
                              std::function<void(nixl_status_t)> completion_callback,
                              size_t &submitted_count_out,
                              int desc_idx,
@@ -280,9 +285,13 @@ public:
     void
     discardWriteBatch(nixlLibfabricWriteBatch &batch);
 
+    /** Enqueue a prepared request for the progress thread to post (PT-owns-endpoint).
+     * @param imm_data WRITE only: immediate data, sent when @p fi_flags has FI_REMOTE_CQ_DATA
+     * @param fi_flags Flags the progress thread posts with (FI_MORE, FI_REMOTE_CQ_DATA)
+     */
     void
     deferTransferRequest(nixlLibfabricReq::OpType op_type,
-                         uint16_t xfer_id,
+                         uint64_t imm_data,
                          uint64_t fi_flags,
                          fi_addr_t dest_addr,
                          int device_id,
