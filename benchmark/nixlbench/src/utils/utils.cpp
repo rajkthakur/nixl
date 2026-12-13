@@ -1259,19 +1259,21 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
 
+    // Each worker runs 1/workers of the iterations, and blocks above LARGE_BLOCK_SIZE run
+    // 1/large_blk_iter_ftr of them (iterationPlan), so round up to a multiple of the product.
     int partition = (workers * large_blk_iter_ftr);
-    if (num_iter % partition) {
-        num_iter += partition - (num_iter % partition);
-        std::cout << "WARNING: Adjusting num_iter to " << num_iter
-                  << " to allow equal distribution to " << workers << " " << worker_kind
-                  << std::endl;
-    }
-    if (warmup_iter % partition) {
-        warmup_iter += partition - (warmup_iter % partition);
-        std::cout << "WARNING: Adjusting warmup_iter to " << warmup_iter
-                  << " to allow equal distribution to " << workers << " " << worker_kind
-                  << std::endl;
-    }
+    auto round_up = [&](int &iter, const char *name) {
+        if (iter % partition) {
+            iter += partition - (iter % partition);
+            std::cout << "WARNING: Adjusting " << name << " to " << iter << ", a multiple of "
+                      << workers << " " << worker_kind << " x --large_blk_iter_ftr "
+                      << large_blk_iter_ftr << ", so the " << worker_kind
+                      << " split it evenly, also for blocks over 1 MiB (which run 1/"
+                      << large_blk_iter_ftr << " of it)" << std::endl;
+        }
+    };
+    round_up(num_iter, "num_iter");
+    round_up(warmup_iter, "warmup_iter");
     partition = (num_initiator_dev * workers);
     if (total_buffer_size % partition) {
         std::cerr << "Total_buffer_size must be divisible by the product of " << workers << " "

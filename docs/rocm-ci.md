@@ -100,8 +100,8 @@ will differ):
 ```
 HIPFILE_STATS_LEVEL=1
 Running: /opt/nixl/bin/nixlbench --backend AIS --filepath /mnt/nvme-nixlbench/nixlbench-ais --initiator_seg_type VRAM --target_seg_type VRAM --gds_mt_num_threads 4 --total_buffer_size 67108864 --start_block_size 65536 --max_block_size 65536 --start_batch_size 1 --max_batch_size 1 --num_iter 200 --warmup_iter 40 --op_type WRITE --check_consistency
-WARNING: Adjusting num_iter to 208 to allow equal distribution to 1 threads
-WARNING: Adjusting warmup_iter to 48 to allow equal distribution to 1 threads
+WARNING: Adjusting num_iter to 208, a multiple of 1 threads x --large_blk_iter_ftr 16, so the threads split it evenly, also for blocks over 1 MiB (which run 1/16 of it)
+WARNING: Adjusting warmup_iter to 48, a multiple of 1 threads x --large_blk_iter_ftr 16, so the threads split it evenly, also for blocks over 1 MiB (which run 1/16 of it)
 Using null runtime for storage backend without ETCD
 AIS backend
 AIS thread_count: 4
