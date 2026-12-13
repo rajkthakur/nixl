@@ -60,11 +60,24 @@ private:
     // How often barrier() polls for the other ranks. A rank leaves the barrier at its first
     // poll after the last rank arrives, so ranks leave up to one interval apart.
     std::chrono::milliseconds barrier_poll;
+    // Polls, 3 s apart, of a message or of its acknowledgment before giving up
+    // (--etcd_recv_timeout_s / 3 s).
+    int msg_polls;
     std::atomic<int> *terminate;
 
-    bool error() const { return terminate != nullptr && *terminate; };
-    bool should_retry(int value, int max = 60) const {
-	    return !error() && value < max;
+    bool
+    error() const {
+        return terminate != nullptr && *terminate;
+    }
+
+    bool
+    should_retry(int value) const {
+        return should_retry(value, msg_polls);
+    }
+
+    bool
+    should_retry(int value, int max) const {
+        return !error() && value < max;
     }
 
     std::string makeTypedKey(const std::string& operation, int src, int dst,
@@ -85,7 +98,8 @@ public:
                     const std::string &etcd_endpoints,
                     const int size,
                     std::atomic<int> *terminate = nullptr,
-                    std::chrono::milliseconds barrier_poll = std::chrono::seconds(3));
+                    std::chrono::milliseconds barrier_poll = std::chrono::seconds(3),
+                    std::chrono::seconds recv_timeout = std::chrono::seconds(180));
     ~xferBenchEtcdRT();
 
     // Setup function to initialize connection and perform registration

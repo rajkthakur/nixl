@@ -34,6 +34,9 @@ constexpr int lease_ttl_s = 30;
 
 // Total wait before barrier() gives up, whatever its poll interval.
 constexpr auto barrier_timeout = std::chrono::seconds(180);
+
+// Interval at which sendInt/recvInt/sendChar/recvChar poll for a message or its acknowledgment.
+constexpr auto msg_poll = std::chrono::seconds(3);
 } // namespace
 
 // ETCD Runtime implementation
@@ -41,12 +44,15 @@ xferBenchEtcdRT::xferBenchEtcdRT(const std::string &benchmark_group,
                                  const std::string &etcd_endpoints,
                                  const int size,
                                  std::atomic<int> *terminate_input,
-                                 std::chrono::milliseconds barrier_poll_input) {
+                                 std::chrono::milliseconds barrier_poll_input,
+                                 std::chrono::seconds recv_timeout) {
     // Store parameters for later use in setup
     stored_etcd_endpoints = etcd_endpoints.empty() ? ETCD_EP_DEFAULT : etcd_endpoints;
     global_size = size;
     terminate = terminate_input;
     barrier_poll = barrier_poll_input;
+    msg_polls = std::max(
+        1, static_cast<int>((recv_timeout + msg_poll - std::chrono::seconds(1)) / msg_poll));
 
     // Initialize other members
     namespace_prefix = "xferbench/" + benchmark_group + "/"; // Namespace for XFER benchmark
@@ -229,13 +235,14 @@ int xferBenchEtcdRT::sendInt(int* buffer, int dest_rank) {
                 client->rm(ack_key);
             } else {
                 // Wait and retry
-                std::this_thread::sleep_for(std::chrono::seconds(3));
+                std::this_thread::sleep_for(msg_poll);
                 retries++;
             }
         }
 
         if (!ack_received) {
-            std::cerr << "Timeout waiting for int data acknowledgment from rank " << dest_rank << std::endl;
+            std::cerr << "Timeout waiting for int data acknowledgment from rank " << dest_rank
+                      << " (--etcd_recv_timeout_s)" << std::endl;
             return -1;
         }
 
@@ -281,13 +288,14 @@ int xferBenchEtcdRT::recvInt(int* buffer, int src_rank) {
             }
         } else {
             // Wait and retry
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+            std::this_thread::sleep_for(msg_poll);
             retries++;
         }
     }
 
     if (!data_received) {
-        std::cerr << "Timeout waiting for int data from rank " << src_rank << std::endl;
+        std::cerr << "Timeout waiting for int data from rank " << src_rank
+                  << " (--etcd_recv_timeout_s)" << std::endl;
         return -1;
     }
 
@@ -322,13 +330,14 @@ int xferBenchEtcdRT::sendChar(char* buffer, size_t count, int dest_rank) {
                 client->rm(ack_key);
             } else {
                 // Wait and retry
-                std::this_thread::sleep_for(std::chrono::seconds(3));
+                std::this_thread::sleep_for(msg_poll);
                 retries++;
             }
         }
 
         if (!ack_received) {
-            std::cerr << "Timeout waiting for char data acknowledgment from rank " << dest_rank << std::endl;
+            std::cerr << "Timeout waiting for char data acknowledgment from rank " << dest_rank
+                      << " (--etcd_recv_timeout_s)" << std::endl;
             return -1;
         }
 
@@ -377,12 +386,13 @@ int xferBenchEtcdRT::recvChar(char* buffer, size_t count, int src_rank) {
         }
 
         // Wait and retry
-        std::this_thread::sleep_for(std::chrono::seconds(3));
+        std::this_thread::sleep_for(msg_poll);
         retries++;
     }
 
     if (!data_received) {
-        std::cerr << "Timeout waiting for char data from rank " << src_rank << std::endl;
+        std::cerr << "Timeout waiting for char data from rank " << src_rank
+                  << " (--etcd_recv_timeout_s)" << std::endl;
         return -1;
     }
 
