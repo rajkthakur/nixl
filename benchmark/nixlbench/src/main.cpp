@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <memory>
 #include <csignal>
+#include <random>
 
 static std::pair<size_t, size_t> getStrideScheme(xferBenchWorker &worker, int num_threads) {
     int initiator_device, target_device;
@@ -82,16 +83,33 @@ static std::vector<std::vector<xferBenchIOV>> createTransferDescLists(xferBenchW
                                                                       int num_threads) {
     auto [count, stride] = getStrideScheme(worker, num_threads);
     std::vector<std::vector<xferBenchIOV>> xfer_lists;
+    // --randomize_location_mode=blockaligned on a network backend: each side places the blocks at
+    // distinct random block-aligned offsets anywhere in its buffer, as a paged KV cache scatters
+    // its pages over the pool. Storage backends shuffle the remote offsets instead (exchangeIOV).
+    // The seed mixes in the side, block size and batch size: the two sides draw different
+    // offsets, and a rerun with the same nonzero --randomize_location_mode_seed moves the same
+    // blocks (see resolveBlockPlacementSeed for 0).
+    const bool random_blocks = !xferBenchConfig::isStorageBackend() &&
+        xferBenchConfig::randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED;
+    std::mt19937_64 rng(
+        xferBenchConfig::randomize_location_mode_seed ^ (worker.isInitiator() ? 0x1ull : 0x2ull) ^
+        (static_cast<uint64_t>(block_size) << 20) ^ (static_cast<uint64_t>(batch_size) << 44));
 
     for (const auto &iov_list: iov_lists) {
         std::vector<xferBenchIOV> xfer_list;
 
         for (const auto &iov : iov_list) {
+            std::vector<size_t> order;
+            if (random_blocks) {
+                order =
+                    xferBenchUtils::randomBlockOrder(iov.len / block_size, count * batch_size, rng);
+            }
             for (size_t i = 0; i < count; i++) {
-                size_t dev_offset = ((i * stride) % iov.len);
+                size_t dev_offset = random_blocks ? 0 : ((i * stride) % iov.len);
 
                 for (size_t j = 0; j < batch_size; j++) {
-                    size_t block_offset = ((j * block_size) % iov.len);
+                    size_t block_offset = random_blocks ? order[i * batch_size + j] * block_size :
+                                                          ((j * block_size) % iov.len);
                     if (block_offset + block_size > iov.len) {
                         // Prevent memory overflow when iov.len is not divisible by block_size
                         block_offset = 0;
@@ -165,6 +183,24 @@ static int processBatchSizes(xferBenchWorker &worker,
     return 0;
 }
 
+// --randomize_location_mode_seed 0 asks for a random seed, as it does for storage backends. On a
+// network backend with --randomize_location_mode blockaligned, draw it once per process and print
+// it, so the placement can be repeated.
+static void
+resolveBlockPlacementSeed() {
+    if (xferBenchConfig::isStorageBackend() ||
+        xferBenchConfig::randomize_location_mode !=
+            XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED ||
+        xferBenchConfig::randomize_location_mode_seed != 0) {
+        return;
+    }
+    std::random_device rd;
+    const uint64_t high = rd();
+    xferBenchConfig::randomize_location_mode_seed = (high << 32) | rd();
+    std::cout << "Block placement seed (--randomize_location_mode_seed): "
+              << xferBenchConfig::randomize_location_mode_seed << std::endl;
+}
+
 namespace {
 std::unique_ptr<xferBenchWorker>
 createWorker() {
@@ -193,6 +229,8 @@ static int
 runBenchmark() {
     int ret = 0;
     int num_workers = xferBenchConfig::workerNum();
+
+    resolveBlockPlacementSeed();
 
     // Create the appropriate worker based on worker configuration
     std::unique_ptr<xferBenchWorker> worker_ptr = createWorker();

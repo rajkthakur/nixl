@@ -673,8 +673,15 @@ interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
                                   # bytealigned: randomizes the offset per iov scrambling the block order instead of being sequential.
 --randomize_location_mode_seed NUM  # random seed used for randomized location mode (default: 0)
                                     # 0 signals using the random_device for the seed
-
 ```
+
+Network backends take `--randomize_location_mode blockaligned` too (`bytealigned` is storage
+only). There each side places the blocks of a request at distinct random block-aligned offsets
+anywhere in its buffer, as a paged KV cache scatters its pages over the pool, instead of at
+consecutive offsets from the start. The two sides draw different offsets. A nonzero
+`--randomize_location_mode_seed` gives the same offsets on a rerun; with 0 (the default) each
+process draws a seed and prints it. `--check_consistency` checks the destination blocks wherever
+they are.
 
 #### Backend-Specific Options
 

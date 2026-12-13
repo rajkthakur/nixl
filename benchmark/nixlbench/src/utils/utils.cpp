@@ -1154,12 +1154,14 @@ xferBenchConfig::loadParams(void) {
                 return -1;
             }
         }
-    } else {
-        if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
-            std::cerr << "Randomization of read/write location is only supported for storage "
-                         "backends. Ignoring randomize_location_mode."
-                      << std::endl;
-        }
+    } else if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE &&
+               randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED) {
+        // Network backends place whole blocks (see createTransferDescLists in main.cpp).
+        std::cerr << "Invalid randomize_location_mode for a network backend: "
+                  << randomize_location_mode << " valid modes are "
+                  << XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE << ", "
+                  << XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED << std::endl;
+        return -1;
     }
 
     // Validate runtime configuration
@@ -1447,6 +1449,14 @@ xferBenchConfig::printConfig() {
     printOption("Mode (--mode=[SG,MG])", mode);
     printOption("Op type (--op_type=[READ,WRITE,QUERY])", op_type);
     printOption("Check consistency (--check_consistency=[0,1])", std::to_string(check_consistency));
+    if (worker_type == XFERBENCH_WORKER_NIXL && !isStorageBackend()) {
+        printOption("Randomize location mode (--randomize_location_mode=[none, blockaligned])",
+                    randomize_location_mode);
+        if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
+            printOption("Randomize location mode seed (--randomize_location_mode_seed=N)",
+                        std::to_string(randomize_location_mode_seed));
+        }
+    }
     printOption("Total buffer size (--total_buffer_size=N)", std::to_string(total_buffer_size));
     printOption("Num initiator dev (--num_initiator_dev=N)", std::to_string(num_initiator_dev));
     printOption("Num target dev (--num_target_dev=N)", std::to_string(num_target_dev));
@@ -1887,6 +1897,20 @@ xferBenchUtils::validateTransfer(bool is_initiator,
     }
 
     return true;
+}
+
+std::vector<size_t>
+xferBenchUtils::randomBlockOrder(size_t n_blocks, size_t n, std::mt19937_64 &rng) {
+    std::vector<size_t> order;
+    order.reserve(n);
+    std::vector<size_t> perm(std::max<size_t>(1, n_blocks));
+    while (order.size() < n) {
+        std::iota(perm.begin(), perm.end(), 0);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        const size_t take = std::min(perm.size(), n - order.size());
+        order.insert(order.end(), perm.begin(), perm.begin() + take);
+    }
+    return order;
 }
 
 void

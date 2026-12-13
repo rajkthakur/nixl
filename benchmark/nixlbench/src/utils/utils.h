@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <optional>
+#include <random>
 #include <nixl_types.h>
 #include <toml++/toml.hpp>
 #include <utils/common/nixl_time.h>
@@ -502,6 +503,12 @@ public:
     printStatsHeader();
     static void
     printStats(bool is_target, size_t block_size, size_t batch_size, xferBenchStats stats);
+
+    // Block indices for --randomize_location_mode=blockaligned on a network backend: n indices
+    // into a buffer of n_blocks blocks, drawn from rng. They are distinct while n <= n_blocks;
+    // past that, every further n_blocks indices are a fresh permutation.
+    static std::vector<size_t>
+    randomBlockOrder(size_t n_blocks, size_t n, std::mt19937_64 &rng);
 };
 
 #endif
