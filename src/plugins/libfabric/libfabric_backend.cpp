@@ -604,9 +604,14 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             LibfabricUtils::getCustomIntParam(
                 getCustomParams(), "post_queue_size", post_queue_size);
 
+            // With pthrDelay 0 the thread never sleeps (see progressThread()), so the rails
+            // neither count their requests nor wake it, and posting costs what it did before.
+            const bool pt_sleeps = progress_thread_delay_.count() > 0;
             for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
                 rail_manager_.getRail(i).setProgressThreadEnabled(true);
-                rail_manager_.getRail(i).setProgressSignal(&rail_manager_.getProgressSignal());
+                if (pt_sleeps) {
+                    rail_manager_.getRail(i).setProgressSignal(&rail_manager_.getProgressSignal());
+                }
                 if (!rail_manager_.getRail(i).initPostQueue(post_queue_size)) {
                     NIXL_ERROR << "Failed to initialize post-queue for rail " << i;
                     throw std::runtime_error("Failed to initialize the rail manager: unable to "

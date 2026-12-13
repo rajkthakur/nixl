@@ -112,7 +112,8 @@ static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
  * postSend() call it, so a post does not wait out the delay.
  *
  * One instance, owned by the rail manager, is shared by all rails. The pools count into it
- * only when the progress thread is enabled (nixlLibfabricRail::setProgressSignal()).
+ * only when the progress thread is enabled with pthrDelay > 0
+ * (nixlLibfabricRail::setProgressSignal()); with pthrDelay 0 the thread never sleeps.
  */
 class nixlLibfabricProgressSignal {
 public:
@@ -815,6 +816,7 @@ private:
     bool progress_thread_enabled_ = false;
 
     // Progress thread pacing (in-flight count, wake on post); nullptr without a progress thread
+    // or with pthrDelay 0
     nixlLibfabricProgressSignal *progress_signal_ = nullptr;
 
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
