@@ -65,3 +65,15 @@ if get_option('buildtype') != 'release'
 
     test('libfabric_cq_error_test', libfabric_cq_error_test, timeout: 120)
 endif
+
+# The plugin has to load on hosts without the NVIDIA driver (e.g. AWS Trainium). A CUDA build
+# reaches libcuda and libcudart at run time through src/utils/libfabric/libfabric_cuda_loader.cpp,
+# so the plugin must not list them as DT_NEEDED. Runs for every build of the shared plugin.
+readelf_prog = find_program('readelf', required: false)
+if readelf_prog.found() and 'LIBFABRIC' not in static_plugins
+    test('libfabric_plugin_cuda_not_needed', find_program('sh'),
+         args: ['-c',
+                'out=$("$0" -d "$1") || exit 2; ' +
+                '! echo "$out" | grep -E "[(]NEEDED[)].*[[]lib(cuda|cudart)[.]so"',
+                readelf_prog.full_path(), libfabric_backend_lib])
+endif
