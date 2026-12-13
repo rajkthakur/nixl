@@ -192,8 +192,11 @@ private:
     // Store user's original progress thread preference
     bool progress_thread_enabled_;
 
-    // Progress thread delay in microseconds
+    // Progress thread delay in microseconds: the longest the thread sleeps when idle
     std::chrono::microseconds progress_thread_delay_;
+
+    // How long the progress thread keeps polling after its last work before it may sleep
+    std::chrono::microseconds progress_thread_spin_;
 
     // Rail Manager - Stack allocated for better performance (mutable for const methods)
     mutable nixlLibfabricRailManager rail_manager_;

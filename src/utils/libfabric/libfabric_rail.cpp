@@ -61,6 +61,33 @@ shmProviderSupportsRuntime(enum fi_hmem_iface runtime) {
 
 } // namespace
 
+// nixlLibfabricProgressSignal Implementation
+
+void
+nixlLibfabricProgressSignal::wake() {
+    if (sleeping_.load()) {
+        wakeAlways();
+    }
+}
+
+void
+nixlLibfabricProgressSignal::wakeAlways() {
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        wake_pending_ = true;
+    }
+    cv_.notify_one();
+}
+
+void
+nixlLibfabricProgressSignal::waitIdle(std::chrono::microseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    sleeping_.store(true);
+    cv_.wait_for(lock, timeout, [this] { return wake_pending_ || inflight_.load() > 0; });
+    wake_pending_ = false;
+    sleeping_.store(false);
+}
+
 // RequestPool Base Class Implementation
 
 RequestPool::RequestPool(size_t pool_size, size_t rail_id)
@@ -111,6 +138,9 @@ RequestPool::release(nixlLibfabricReq *req) const {
     req->chunk_size = 0;
     req->completion_callback = nullptr;
     memset(&req->ctx, 0, sizeof(fi_context));
+    if (progress_signal_) {
+        progress_signal_->dataRequestReleased();
+    }
 
     // Use pool_index instead of pointer arithmetic for deque compatibility
     size_t idx = req->pool_index;
@@ -169,6 +199,9 @@ RequestPool::allocateReq(uint32_t req_id) {
     nixlLibfabricReq *req = &requests_[idx];
     req->in_use = true;
     req->xfer_id = req_id;
+    if (progress_signal_) {
+        progress_signal_->dataRequestAllocated();
+    }
 
     return req;
 }
@@ -789,6 +822,12 @@ nixlLibfabricRail::setProgressThreadEnabled(bool enabled) {
 }
 
 void
+nixlLibfabricRail::setProgressSignal(nixlLibfabricProgressSignal *signal) {
+    progress_signal_ = signal;
+    data_request_pool_.setProgressSignal(signal);
+}
+
+void
 nixlLibfabricRail::addVramDevice(int device_id) {
     if (device_id < 0) {
         return;
@@ -950,15 +989,18 @@ nixlLibfabricRail::progressCompletionQueue() {
     }
 
     // PT-owns-endpoint: drain pending posts AFTER processing completions
+    size_t drained = 0;
     if (progress_thread_enabled_) {
-        nixl_status_t status = drainPostQueue();
+        nixl_status_t status = drainPostQueue(drained);
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "Failed to drain post-qeueu";
             return status;
         }
     }
 
-    return (ret > 0) ? NIXL_SUCCESS : NIXL_IN_PROG;
+    // Posting queued requests is work too: the progress thread must not sleep right after it,
+    // since their completions follow within microseconds.
+    return (ret > 0 || drained > 0) ? NIXL_SUCCESS : NIXL_IN_PROG;
 }
 
 void
@@ -1367,12 +1409,17 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
 void
 nixlLibfabricRail::enqueuePost(const nixlLibfabricPostRequest &req) {
     post_ring_.push(req);
+    // The progress thread may be waiting out pthrDelay; end the wait so the post goes out now
+    if (progress_signal_) {
+        progress_signal_->wake();
+    }
 }
 
 nixl_status_t
-nixlLibfabricRail::drainPostQueue() {
+nixlLibfabricRail::drainPostQueue(size_t &drained_out) {
     nixlLibfabricPostRequest pr;
     int posted = 0;
+    drained_out = 0;
 #if HAVE_CUDA
     // Applying the engine's CUDA context takes the engine's context lock, so a CUDA post reuses
     // the context that an earlier CUDA post of this drain applied, as long as:
@@ -1394,6 +1441,7 @@ nixlLibfabricRail::drainPostQueue() {
     size_t post_req_count = 0;
     while (post_req_count < POST_MAX_BATCH_SIZE && post_ring_.pop(pr)) {
         ++post_req_count;
+        drained_out = post_req_count;
         int ret = -FI_EAGAIN;
 
 #if HAVE_CUDA

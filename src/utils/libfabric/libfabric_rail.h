@@ -27,6 +27,8 @@
 #include <mutex>
 #include <shared_mutex>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <ostream>
 #include <stack>
@@ -97,6 +99,66 @@ static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
               "back to the request");
 #pragma GCC diagnostic pop
 
+/**
+ * @brief Paces the progress thread: counts the data requests in flight and lets the thread
+ * wait when it has nothing to progress, until a post wakes it.
+ *
+ * A data request (WRITE/READ) is counted from its allocation, just before it is posted or
+ * queued for the progress thread, until it is released on completion or on error. While any
+ * is in flight the progress thread keeps polling, so a completion is not left in the CQ for a
+ * sleep. With none in flight, waitIdle() waits up to pthrDelay, and wake() (called by
+ * enqueuePost()) ends the wait, so a post does not wait out the delay either.
+ *
+ * One instance, owned by the rail manager, is shared by all rails. The pools count into it
+ * only when the progress thread is enabled (nixlLibfabricRail::setProgressSignal()).
+ */
+class nixlLibfabricProgressSignal {
+public:
+    /** Count a data request that was allocated for a post */
+    void
+    dataRequestAllocated() {
+        inflight_.fetch_add(1);
+    }
+
+    /** Uncount a data request on its release (completion, error, or failed post) */
+    void
+    dataRequestReleased() {
+        inflight_.fetch_sub(1);
+    }
+
+    /** Data requests allocated and not yet released, on all rails */
+    size_t
+    inflight() const {
+        return inflight_.load();
+    }
+
+    /** Wake the progress thread if it waits in waitIdle(). Costs one atomic load otherwise. */
+    void
+    wake();
+
+    /** Wake the progress thread, also when it is just about to wait (shutdown) */
+    void
+    wakeAlways();
+
+    /**
+     * @brief Progress thread only: wait up to @p timeout. Returns early on wake() and when a
+     * data request is in flight, without waiting at all if one already is.
+     */
+    void
+    waitIdle(std::chrono::microseconds timeout);
+
+private:
+    // inflight_ and sleeping_ are seq_cst: a producer increments inflight_ (allocation) before
+    // it reads sleeping_ (wake()), and waitIdle() sets sleeping_ before it reads inflight_.
+    // So either the producer sees the thread waiting and notifies it, or the thread sees the
+    // request and does not wait.
+    alignas(64) std::atomic<size_t> inflight_{0};
+    alignas(64) std::atomic<bool> sleeping_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool wake_pending_ = false; // guarded by mutex_
+};
+
 /** Thread-safe request pool with O(1) allocation/release */
 class RequestPool {
 public:
@@ -122,6 +184,12 @@ public:
     virtual nixl_status_t
     expandPool() = 0;
 
+    /** Count every allocation and release of this pool in @p signal (nullptr: do not count) */
+    void
+    setProgressSignal(nixlLibfabricProgressSignal *signal) {
+        progress_signal_ = signal;
+    }
+
 protected:
     /** Common allocation logic shared by both pool types */
     nixlLibfabricReq *
@@ -146,6 +214,7 @@ protected:
     size_t rail_id_; ///< Rail ID for this pool
     size_t initial_pool_size_; ///< Original pool size for expansion calculations
     mutable std::mutex pool_mutex_; ///< Thread safety protection
+    nixlLibfabricProgressSignal *progress_signal_ = nullptr; ///< In-flight count, if any
 };
 
 /** Buffer chunk structure for control request pool */
@@ -548,9 +617,11 @@ public:
     void
     enqueuePost(const nixlLibfabricPostRequest &req);
 
-    /** Drain pending posts (called by progress thread) */
+    /** Drain pending posts (called by progress thread)
+     * @param drained_out Number of queued requests taken off the queue, posted or failed
+     */
     nixl_status_t
-    drainPostQueue();
+    drainPostQueue(size_t &drained_out);
 
     // Callback registration methods
     /** Set callback for notification message processing.
@@ -580,6 +651,13 @@ public:
     isProgressThreadEnabled() const {
         return progress_thread_enabled_;
     }
+
+    /**
+     * @brief Count this rail's data requests in @p signal and wake the progress thread through
+     * it on every enqueuePost(). Set before the first transfer, with the progress thread.
+     */
+    void
+    setProgressSignal(nixlLibfabricProgressSignal *signal);
 
     /** No VRAM is registered on this rail */
     static constexpr int VRAM_DEVICE_NONE = -1;
@@ -693,6 +771,9 @@ private:
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
+
+    // Progress thread pacing (in-flight count, wake on post); nullptr without a progress thread
+    nixlLibfabricProgressSignal *progress_signal_ = nullptr;
 
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
     // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,

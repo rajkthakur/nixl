@@ -345,6 +345,13 @@ public:
     nixl_status_t
     progressActiveRails(ProgressCudaDevice cuda_device);
 
+    /** Progress thread pacing shared by all rails: data requests in flight, and the wait
+     *  the progress thread sleeps in when idle (see nixlLibfabricProgressSignal). */
+    nixlLibfabricProgressSignal &
+    getProgressSignal() {
+        return progress_signal_;
+    }
+
     /** Validate that all rails are properly initialized
      * @return NIXL_SUCCESS if all rails initialized, error code otherwise
      */
@@ -451,6 +458,10 @@ private:
 
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
+
+    // Data requests in flight on all rails, and the progress thread's idle wait. Declared
+    // before rails_ so that it outlives the rails, whose request pools count into it.
+    nixlLibfabricProgressSignal progress_signal_;
 
     // Rail allocation
     std::vector<std::unique_ptr<nixlLibfabricRail>> rails_;
