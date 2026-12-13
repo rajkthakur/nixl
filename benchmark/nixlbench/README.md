@@ -629,6 +629,7 @@ boundaries, large blocks with multiple workers, and phase warning behavior.
 --num_target_dev NUM       # Number of devices in target processes (default: 1)
 --enable_pt                # Enable progress thread (only used with nixl worker)
 --progress_threads NUM     # Number of progress threads (default: 0)
+--pthr_delay_us US         # Progress thread sleep between polls, in us; 0 does not sleep (default: 0, needs --enable_pt)
 --enable_vmm               # Enable VMM memory allocation for VRAM buffers
 --vmm_gdr_capable BOOL     # Set gpuDirectRDMACapable for non-localized VMM(default: true)
 --use_localized DOMAIN     # VMM locality: -1 disabled, 0 domain 0, 1 domain 1; requires --enable_vmm

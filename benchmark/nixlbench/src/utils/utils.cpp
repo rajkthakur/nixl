@@ -190,6 +190,10 @@ NB_ARG_INT32(num_initiator_dev, 1, "Number of device in initiator process");
 NB_ARG_INT32(num_target_dev, 1, "Number of device in target process");
 NB_ARG_BOOL(enable_pt, false, "Enable Progress Thread (only used with nixl worker)");
 NB_ARG_UINT64(progress_threads, 0, "Number of progress threads");
+NB_ARG_UINT64(pthr_delay_us,
+              0,
+              "Progress thread sleep between polls, in us (nixlAgentConfig::pthrDelay); 0 does "
+              "not sleep. Needs --enable_pt (only used with nixl worker)");
 NB_ARG_BOOL(enable_vmm, false, "Enable VMM memory allocation for VRAM buffers");
 NB_ARG_BOOL(vmm_gdr_capable, true, "Set gpuDirectRDMACapable for non-localized VMM allocations");
 NB_ARG_INT32(use_localized,
@@ -451,6 +455,7 @@ int xferBenchConfig::warmup_iter = 0;
 int xferBenchConfig::num_threads = 0;
 bool xferBenchConfig::enable_pt = false;
 size_t xferBenchConfig::progress_threads = 0;
+uint64_t xferBenchConfig::pthr_delay_us = 0;
 bool xferBenchConfig::enable_vmm = false;
 bool xferBenchConfig::vmm_gdr_capable = true;
 int xferBenchConfig::use_localized = -1;
@@ -795,6 +800,7 @@ xferBenchConfig::loadParams(void) {
         backend_mems = discoverPluginMems(backend);
         enable_pt = NB_ARG(enable_pt);
         progress_threads = NB_ARG(progress_threads);
+        pthr_delay_us = NB_ARG(pthr_delay_us);
         device_list = NB_ARG(device_list);
         enable_vmm = NB_ARG(enable_vmm);
         vmm_gdr_capable = NB_ARG(vmm_gdr_capable);
@@ -1307,6 +1313,7 @@ xferBenchConfig::printConfig() {
             backend);
         printOption("Enable pt (--enable_pt=[0,1])", std::to_string(enable_pt));
         printOption("Progress threads (--progress_threads=N)", std::to_string(progress_threads));
+        printOption("Progress thread delay (--pthr_delay_us=N)", std::to_string(pthr_delay_us));
         printOption("Device list (--device_list=dev1,dev2,...)", device_list);
         printOption("Enable VMM (--enable_vmm=[0,1])", std::to_string(enable_vmm));
         printOption("VMM GPUDirect RDMA capable (--vmm_gdr_capable=[0,1])",
