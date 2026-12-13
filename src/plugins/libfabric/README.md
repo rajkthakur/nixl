@@ -145,6 +145,9 @@ rails are selected from adjacent NUMA nodes, according to NUMA distance (i.e. ra
 nodes are selected first), while keeping the same effort to avoid saturating topmost PCIe bridges
 - If user override exceeds total capacity of all EFA devices on the machine, then all rails will be
 used for DRAM_SEG memory type
+- If the EFA devices report no PCIe link speed, the limit cannot be computed, so DRAM_SEG uses all
+rails and a user override is ignored with a warning. The EFA devices of trn1.32xlarge, trn2.48xlarge
+and p4d.24xlarge report link speed 0 (sysfs `current_link_speed` reads "Unknown")
 
 ### Summary
 

@@ -212,7 +212,29 @@ static TopologyInfo topologies[] = {
      .numa_capacity = 0, // topmost switch/bridge on c5 report link speed 0
      .numa_rail_count = 1, // should default to all rails, which is 1
      .test_scenarios = {{false, 0}, {true, 50}, {true, 100}, {true, 200}},
-     .rail_partition = {{{0}}, {{0}}}} // pretending single switch in each node, both using rail 0
+     .rail_partition = {{{0}}, {{0}}}}, // pretending single switch in each node, both using rail 0
+
+    //
+    // Trn-series
+    //
+
+    // trn2.48xl instance type: 16 EFA devices, 2 under each of 8 PCIe switches (4 per NUMA
+    // node). The EFA devices report PCIe link speed 0 (their parent ports report 15.75 GB/s),
+    // so the upstream link speed is unknown and DRAM_SEG uses all rails, whatever
+    // max_bw_per_dram_seg says.
+    {.enable = true,
+     .instance_type = "trn2.48xl",
+     .topo_file = "trn2.48xl-topo.xml",
+     .numa_node_count = 2,
+     .nic_count = 16,
+     .nic_line_speed = 200,
+     .nic_upstream_link_speed = 0, // trn2 EFA devices report link speed 0
+     .switch_count = 4, // 4 switches per numa node
+     .numa_capacity = 63, // 4 topmost switches with 15.75 GB/s link speed
+     .numa_rail_count = 16, // should default to all rails, which is 16
+     .test_scenarios = {{false, 0}, {true, 200}, {true, 800}},
+     .rail_partition = {{{0, 1, 2, 3, 4, 5, 6, 7}}, {{8, 9, 10, 11, 12, 13, 14, 15}}}}
+    // pretending single switch in each node, since all rails are expected
 
     // end of list
 };
@@ -1460,7 +1482,8 @@ validateRailSelection(const std::vector<size_t> &selected_rails,
         curr_topology->nic_line_speed ? bandwidth / curr_topology->nic_line_speed : 1;
     expected_rail_count = std::max(1ul, expected_rail_count);
     expected_rail_count = std::min(curr_topology->nic_count, expected_rail_count);
-    if (curr_topology->numa_capacity == 0) {
+    // without NUMA node capacity or NIC upstream link speed, every rail is used
+    if (curr_topology->numa_capacity == 0 || curr_topology->nic_upstream_link_speed == 0) {
         expected_rail_count = curr_topology->nic_count;
     }
     if (rail_count != expected_rail_count) {
