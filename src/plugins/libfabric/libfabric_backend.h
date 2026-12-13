@@ -193,8 +193,11 @@ private:
     // Store user's original progress thread preference
     bool progress_thread_enabled_;
 
-    // Progress thread delay in microseconds
+    // Progress thread delay in microseconds: the longest the thread sleeps when idle
     std::chrono::microseconds progress_thread_delay_;
+
+    // How long the progress thread keeps polling after its last work before it may sleep
+    std::chrono::microseconds progress_thread_spin_;
 
     // Rail Manager - Stack allocated for better performance (mutable for const methods)
     mutable nixlLibfabricRailManager rail_manager_;
@@ -254,6 +257,7 @@ private:
         uint32_t total_message_length; // Total length of complete message (all fragments)
         uint16_t agent_name_length; // Length of agent_name in combined payload
         bool xfer_failed; // Initiator reported the transfer failed; stop waiting for its writes
+        bool awaited = false; // Counted in the progress signal (see setAwaitedLocked())
 
         PendingNotification(uint16_t xfer_id)
             : notif_xfer_id(xfer_id),
@@ -703,6 +707,20 @@ public:
      */
     void
     completePendingIfReadyLocked(pending_map_t::iterator it);
+
+    /**
+     * @brief Count or uncount @p pending as awaited in the progress signal
+     *
+     * A notification whose message (or part of it) has arrived while some of its writes or
+     * fragments have not is awaited: the rest follows within microseconds, so the progress
+     * thread keeps polling for it instead of sleeping (see progressThread()). Writes that
+     * arrive ahead of their message are not counted, since a write without a notification
+     * leaves the same kind of entry.
+     *
+     * @pre receiver_tracking_mutex_ is held by the caller
+     */
+    void
+    setAwaitedLocked(PendingNotification &pending, bool awaited);
 };
 
 #endif
