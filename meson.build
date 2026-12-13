@@ -469,14 +469,28 @@ etcd_dep = dependency('etcd-cpp-api', required : false)
 etcd_inc_path = get_option('etcd_inc_path')
 etcd_lib_path = get_option('etcd_lib_path')
 if not etcd_dep.found() and etcd_lib_path != ''
-    etcd_lib = cpp.find_library('etcd-cpp-api', dirs: etcd_lib_path)
+    # A full etcd-cpp-apiv3 build installs libetcd-cpp-api. A -DBUILD_ETCD_CORE_ONLY=ON
+    # build (no cpprestsdk; what benchmark/nixlbench/README.md builds) installs only
+    # libetcd-cpp-api-core and no etcd/Client.hpp. NIXL uses only the synchronous
+    # client (etcd/SyncClient.hpp, etcd/Watcher.hpp), which both builds provide.
+    foreach etcd_lib_name : ['etcd-cpp-api', 'etcd-cpp-api-core']
+        etcd_lib = cpp.find_library(etcd_lib_name, dirs: etcd_lib_path, required: false)
+        if etcd_lib.found()
+            break
+        endif
+    endforeach
     if etcd_lib.found()
-        if cpp.has_header('etcd/Client.hpp', args : '-I' + etcd_inc_path)
+        if cpp.has_header('etcd/SyncClient.hpp', args : '-I' + etcd_inc_path)
             etcd_inc = include_directories(etcd_inc_path, is_system: true)
             etcd_dep = declare_dependency(
                         include_directories : etcd_inc,
                         dependencies : etcd_lib)
+            message('Found etcd-cpp-api library ' + etcd_lib_name + ' in ' + etcd_lib_path)
+        else
+            message('etcd/SyncClient.hpp not found under etcd_inc_path=' + etcd_inc_path)
         endif
+    else
+        error('etcd_lib_path=' + etcd_lib_path + ' has neither libetcd-cpp-api nor libetcd-cpp-api-core')
     endif
 endif
 
