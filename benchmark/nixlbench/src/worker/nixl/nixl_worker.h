@@ -84,6 +84,12 @@ class xferBenchNixlWorker: public xferBenchWorker {
                          std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
                          std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) override;
 
+        // --contention: decode-interference test. make_lists(block_size, n_blocks) builds this
+        // side's transfer lists for one block size. Returns 0, or -1 on failure.
+        using listMaker = std::function<std::vector<std::vector<xferBenchIOV>>(size_t, size_t)>;
+        int
+        runContention(const listMaker &make_lists);
+
     private:
         nixl_status_t
         transferObjects(nixl_xfer_op_t operation,

@@ -39,6 +39,7 @@
 
 #include "runtime/etcd/etcd_rt.h"
 #include "utils/neuron.h"
+#include "utils/neuron_load.h"
 #include "utils/utils.h"
 
 namespace {
@@ -164,6 +165,37 @@ NB_ARG_BOOL(efa_check,
             true,
             "LIBFABRIC: read the EFA device counters around every row and report whether the "
             "RDMA byte counters cover the payload (no host bounce buffer)");
+// Decode-interference test (--contention)
+NB_ARG_BOOL(contention,
+            false,
+            "Run the decode-interference test instead of the sweep: the side whose memory "
+            "receives the data (target for WRITE, initiator for READ) runs --load_neff in a "
+            "loop on --load_cores, and the initiator alternates idle (A) and background "
+            "transfer (B) blocks; reports the change in per-execution time on --itl_core");
+NB_ARG_STRING(load_neff, "", "--contention: NEFF to run in a loop (the decode stand-in)");
+NB_ARG_STRING(load_cores,
+              "",
+              "--contention: NeuronCores for the load among the visible ones, e.g. 0-7 "
+              "(default all visible)");
+NB_ARG_INT32(itl_core, 0, "--contention: core whose execution time is reported as ITL");
+NB_ARG_UINT64(load_hbm_bytes,
+              0,
+              "--contention: HBM bytes per execution (default: hbm_bytes in <load_neff>.json)");
+NB_ARG_UINT32(hbm_peak_gbps, 2900, "--contention: HBM peak per chip in GB/s (Trn2 2900)");
+NB_ARG_INT32(cores_per_chip, 8, "--contention: NeuronCores per chip, for chip HBM utilization");
+NB_ARG_UINT32(util_target_pct, 80, "--contention: HBM utilization arm A should reach, in %");
+NB_ARG_INT32(contention_pairs, 6, "--contention: A/B block pairs per block size (ABBA order)");
+NB_ARG_UINT32(contention_block_ms, 10000, "--contention: measured time per block, in ms");
+NB_ARG_UINT32(contention_settle_ms, 1000, "--contention: unmeasured lead-in per block, in ms");
+NB_ARG_UINT64(contention_batch_bytes,
+              16777216,
+              "--contention: bytes per background request (blocks = this / block size); "
+              "--pipeline_depth requests stay in flight");
+NB_ARG_BOOL(contention_notif,
+            true,
+            "--contention: send a notification with every background request, as the sweep "
+            "does; 0 sends the background WRITEs/READs without one");
+NB_ARG_STRING(contention_out, "", "--contention: directory for itl_blocks.csv and itl_summary.csv");
 NB_ARG_UINT64(total_buffer_size,
               8LL * 1024 * (1 << 20),
               "Total buffer size across device for each process");
@@ -450,6 +482,20 @@ std::string xferBenchConfig::mode = "";
 std::string xferBenchConfig::op_type = "";
 bool xferBenchConfig::check_consistency = false;
 bool xferBenchConfig::efa_check = true;
+bool xferBenchConfig::contention = false;
+std::string xferBenchConfig::load_neff = "";
+std::string xferBenchConfig::load_cores = "";
+int xferBenchConfig::itl_core = 0;
+uint64_t xferBenchConfig::load_hbm_bytes = 0;
+uint32_t xferBenchConfig::hbm_peak_gbps = 2900;
+int xferBenchConfig::cores_per_chip = 8;
+uint32_t xferBenchConfig::util_target_pct = 80;
+int xferBenchConfig::contention_pairs = 6;
+uint32_t xferBenchConfig::contention_block_ms = 10000;
+uint32_t xferBenchConfig::contention_settle_ms = 1000;
+uint64_t xferBenchConfig::contention_batch_bytes = 16777216;
+bool xferBenchConfig::contention_notif = true;
+std::string xferBenchConfig::contention_out = "";
 size_t xferBenchConfig::total_buffer_size = 0;
 bool xferBenchConfig::recreate_xfer = false;
 int xferBenchConfig::num_initiator_dev = 0;
@@ -1007,6 +1053,46 @@ xferBenchConfig::loadParams(void) {
     }
     check_consistency = NB_ARG(check_consistency);
     efa_check = NB_ARG(efa_check);
+    contention = NB_ARG(contention);
+    load_neff = NB_ARG(load_neff);
+    load_cores = NB_ARG(load_cores);
+    itl_core = NB_ARG(itl_core);
+    load_hbm_bytes = NB_ARG(load_hbm_bytes);
+    hbm_peak_gbps = NB_ARG(hbm_peak_gbps);
+    cores_per_chip = NB_ARG(cores_per_chip);
+    util_target_pct = NB_ARG(util_target_pct);
+    contention_pairs = NB_ARG(contention_pairs);
+    contention_block_ms = NB_ARG(contention_block_ms);
+    contention_settle_ms = NB_ARG(contention_settle_ms);
+    contention_batch_bytes = NB_ARG(contention_batch_bytes);
+    contention_notif = NB_ARG(contention_notif);
+    contention_out = NB_ARG(contention_out);
+    if (contention) {
+        if (worker_type != XFERBENCH_WORKER_NIXL || isStorageBackend()) {
+            std::cerr << "--contention needs the nixl worker and a network backend" << std::endl;
+            return -1;
+        }
+        // signFlipP() enumerates 2^pairs sign assignments.
+        if (contention_pairs < 1 || contention_pairs > 20 || contention_batch_bytes == 0 ||
+            cores_per_chip < 1 || contention_block_ms == 0) {
+            std::cerr << "--contention: need 1 <= contention_pairs <= 20, "
+                         "contention_batch_bytes > 0, cores_per_chip >= 1, "
+                         "contention_block_ms > 0"
+                      << std::endl;
+            return -1;
+        }
+        try {
+            const auto cores = parseCoreList(load_cores);
+            if (std::any_of(cores.begin(), cores.end(), [](int c) { return c < 0; })) {
+                throw std::invalid_argument("negative core");
+            }
+        }
+        catch (const std::exception &) {
+            std::cerr << "--load_cores: expected a list like 0-7 or 0,2,4, got '" << load_cores
+                      << "'" << std::endl;
+            return -1;
+        }
+    }
     if (backend == XFERBENCH_BACKEND_DAOS && daos_mount_path.empty() &&
         (op_type == XFERBENCH_OP_READ || check_consistency)) {
         std::cerr << "DAOS READ and consistency checks require --daos_mount_path" << std::endl;
@@ -1472,6 +1558,18 @@ xferBenchConfig::printConfig() {
     printOption("Check consistency (--check_consistency=[0,1])", std::to_string(check_consistency));
     if (backend == XFERBENCH_BACKEND_LIBFABRIC) {
         printOption("EFA path check (--efa_check=[0,1])", std::to_string(efa_check));
+    }
+    if (contention) {
+        printOption("Contention test (--contention)", "on");
+        printOption("Load NEFF (--load_neff)", load_neff);
+        printOption("Load cores (--load_cores)", load_cores.empty() ? "all" : load_cores);
+        printOption("ITL core (--itl_core)", std::to_string(itl_core));
+        printOption("A/B pairs (--contention_pairs)", std::to_string(contention_pairs));
+        printOption("Block ms (--contention_block_ms)", std::to_string(contention_block_ms));
+        printOption("Bytes per bg request (--contention_batch_bytes)",
+                    std::to_string(contention_batch_bytes));
+        printOption("Bg notifications (--contention_notif=[0,1])",
+                    std::to_string(contention_notif));
     }
     if (worker_type == XFERBENCH_WORKER_NIXL && !isStorageBackend()) {
         printOption("Randomize location mode (--randomize_location_mode=[none, blockaligned])",

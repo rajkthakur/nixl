@@ -17,11 +17,13 @@
  */
 
 #include "neuron.h"
+#include "neuron_load.h"
 #include "utils.h"
 
 #include <cstdlib>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -184,7 +186,30 @@ neuronCoreCount() {
         // analogous to cudaSetDevice() scoping a CUDA process to one GPU.
         // Without this, nrt_init() claims ALL visible cores by default,
         // preventing sibling processes on the same host from initializing.
-        if (XFERBENCH_MODE_SG == xferBenchConfig::mode) {
+        if (XFERBENCH_MODE_SG == xferBenchConfig::mode && xferBenchConfig::contention) {
+            // --contention runs --load_neff on --load_cores next to the transfer buffer (vnc 0),
+            // so those cores must be visible too: claim cores 0..max(--load_cores) instead of 1,
+            // or leave every core visible when --load_cores is unset (the load's default).
+            const char *num_cores = getenv("NEURON_RT_NUM_CORES");
+            const char *visible_cores = getenv("NEURON_RT_VISIBLE_CORES");
+            if (!num_cores && !visible_cores) {
+                const auto cores = parseCoreList(xferBenchConfig::load_cores);
+                if (cores.empty()) {
+                    std::cerr << "nixlbench: --contention without --load_cores: leaving all "
+                                 "NeuronCores visible for the load"
+                              << std::endl;
+                } else {
+                    const std::string n =
+                        std::to_string(*std::max_element(cores.begin(), cores.end()) + 1);
+                    if (setenv("NEURON_RT_NUM_CORES", n.c_str(), 0) != 0) {
+                        std::cerr << "nixlbench: failed to set NEURON_RT_NUM_CORES" << std::endl;
+                        return -1;
+                    }
+                    std::cerr << "nixlbench: --contention: set NEURON_RT_NUM_CORES=" << n
+                              << " for --load_cores " << xferBenchConfig::load_cores << std::endl;
+                }
+            }
+        } else if (XFERBENCH_MODE_SG == xferBenchConfig::mode) {
             const char *num_cores = getenv("NEURON_RT_NUM_CORES");
             const char *visible_cores = getenv("NEURON_RT_VISIBLE_CORES");
             if (!num_cores && !visible_cores) {

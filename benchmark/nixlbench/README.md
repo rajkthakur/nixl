@@ -669,6 +669,43 @@ descriptors). The receiver checks for each message every 3 s, and the sender che
 the acknowledgment, each for up to `--etcd_recv_timeout_s`. Raise it when one rank can spend
 longer than that between two exchanges, as in a slow setup on one side.
 
+#### Decode-Interference Test (Neuron)
+```
+--contention               # Run the decode-interference test instead of the sweep (nixl worker, network backend)
+--load_neff PATH           # NEFF the decode side runs in a loop as the decode stand-in
+--load_cores LIST          # NeuronCores for the load among the visible ones, e.g. 0-7 (default: all visible)
+--itl_core N               # Core whose per-execution time is reported as ITL (default: 0)
+--load_hbm_bytes N         # HBM bytes per execution (default: hbm_bytes in <load_neff>.json)
+--hbm_peak_gbps N          # HBM peak per chip in GB/s, for utilization (default: 2900, Trn2)
+--cores_per_chip N         # NeuronCores per chip, for utilization (default: 8)
+--util_target_pct N        # HBM utilization arm A should reach, in % (default: 80)
+--contention_pairs N       # A/B block pairs per block size, run in ABBA order, 1 to 20 (default: 6)
+--contention_block_ms MS   # Measured time per block (default: 10000)
+--contention_settle_ms MS  # Unmeasured lead-in per block (default: 1000)
+--contention_batch_bytes N # Bytes per background request; --pipeline_depth requests stay in flight (default: 16777216)
+--contention_notif BOOL    # Send a notification with every background request (default: true)
+--contention_out DIR       # Directory for itl_blocks.csv and itl_summary.csv
+```
+
+With `--contention`, the side whose memory receives the data (the target for WRITE, the initiator
+for READ: the decode side of a P/D pair) loads `--load_neff` on `--load_cores` and runs it in a
+loop, one thread per core, recording the time of every execution. For each block size from
+`--start_block_size` to `--max_block_size`, the initiator alternates idle blocks (A) and blocks
+(B) that keep `--pipeline_depth` requests of `--contention_batch_bytes` in flight, and the two
+sides meet at a barrier at every block edge. The decode side prints, per block size, the median
+over pairs of the B-vs-A change in p50 and p99 execution time on `--itl_core`, an exact
+sign-flip p-value for each, the chip HBM utilization in each arm, and the background GB/s and
+EFA path verdict. The target drains notifications on a thread of its own, so the agent runs with
+`NIXL_THREAD_SYNC_RW`. `--contention_notif 0` sends the background requests without
+notifications, and the target reports how many it drained either way.
+
+In SG mode nixlbench scopes each process to one NeuronCore (`NEURON_RT_NUM_CORES=1`) when neither
+`NEURON_RT_NUM_CORES` nor `NEURON_RT_VISIBLE_CORES` is set. With `--contention` it claims cores
+0 to the highest `--load_cores` entry instead, or leaves every core visible when `--load_cores`
+is unset. The transfer buffer stays on the first visible core. Loading a NEFF on several cores
+can take minutes, so the other side waits up to 30 minutes for the load to start. Use
+`--etcd_barrier_poll_ms 10` with ETCD, so both sides leave each block-edge barrier together.
+
 #### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```
 --filepath DIR             # Existing directory where the benchmark files are created (default: current directory)
