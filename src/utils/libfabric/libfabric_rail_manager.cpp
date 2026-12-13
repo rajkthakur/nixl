@@ -263,6 +263,18 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
     NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
 
+    // NOTE: corresponding env var is NIXL_LIBFABRIC_NEURON_ALL_RAILS, and it overrides the
+    // custom parameter. Any non-zero value turns it on.
+    size_t neuron_all_rails = 0;
+    if (LibfabricUtils::getCustomIntParam(custom_params, "neuron_all_rails", neuron_all_rails) ==
+        NIXL_SUCCESS) {
+        neuron_all_rails_ = neuron_all_rails != 0;
+    }
+    if (neuron_all_rails_ && runtime_ == FI_HMEM_NEURON) {
+        NIXL_INFO << "Neuron VRAM_SEG registrations select all " << rails_.size()
+                  << " rails (neuron_all_rails, experimental)";
+    }
+
     // load from config or compute bandwidth limit per NUMA node
     // then from that deduce rail count limit
     // finally choose appropriate rail selection policy:
@@ -864,6 +876,18 @@ nixlLibfabricRailManager::selectRailsForMemory(void *mem_addr,
             NIXL_ERROR << "No valid rail mapping found for device PCI " << device_pci_bus_id
                        << " (checked " << device_efa_devices.size() << " EFA devices)";
             return {};
+        }
+
+        if (neuron_all_rails_ && runtime_ == FI_HMEM_NEURON &&
+            device_rails.size() < rails_.size()) {
+            // Rails stay in index order, so a striped transfer sends chunk i from local rail i
+            // to remote rail i when the peer registers on all rails too.
+            NIXL_DEBUG << "VRAM memory " << mem_addr << " on Neuron device " << device_id
+                       << " (attached EFA PCI " << device_pci_bus_id << ", rail "
+                       << device_rails.front() << ") will use all " << rails_.size()
+                       << " rails (neuron_all_rails)";
+            nixlLibfabricAllRailSelectionPolicy::selectAllRails(device_rails, rails_.size());
+            return device_rails;
         }
 
         NIXL_DEBUG << "VRAM memory " << mem_addr << " on device PCI " << device_pci_bus_id

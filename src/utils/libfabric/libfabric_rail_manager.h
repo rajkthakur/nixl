@@ -449,6 +449,11 @@ private:
     enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
     DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
 
+    /** Experimental: a Neuron VRAM_SEG registration selects every rail instead of only the
+     * rail of the EFA device attached to the Neuron device, so large transfers stripe. init()
+     * sets it from the neuron_all_rails parameter (NIXL_LIBFABRIC_NEURON_ALL_RAILS). */
+    bool neuron_all_rails_ = false;
+
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
 
