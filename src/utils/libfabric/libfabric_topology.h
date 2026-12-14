@@ -258,10 +258,10 @@ public:
     /**
      * @brief The network devices of getAllDevices(), ordered by pathDistance() from one of them.
      * @param efa_device The device to measure from. It comes first.
-     * @return The devices, nearest first. Devices at the same distance follow efa_device in
-     * getAllDevices() order, wrapping around, so that devices measured from different origins
-     * spread over different devices of a tie. A device hwloc cannot place goes after all the
-     * others. Empty when efa_device is not one of getAllDevices().
+     * @return The devices, nearest first. Devices at the same distance follow efa_device in PCI
+     * address order, wrapping around, so that devices measured from different origins spread
+     * over different devices of a tie. A device hwloc cannot place goes after all the others.
+     * Empty when efa_device is not one of getAllDevices().
      */
     std::vector<std::string>
     getDevicesByDistance(const std::string &efa_device) const;
