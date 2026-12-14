@@ -764,7 +764,7 @@ Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
 
 **LIBFABRIC Backend:**
 ```
---efa_check BOOL           # Check per row that the EFA RDMA byte counters cover the payload (default: true)
+--efa_check BOOL           # Check per row that the EFA RDMA byte counters cover the payload (default: false)
 ```
 
 With `--efa_check`, each side reads the EFA device counters (sysfs `hw_counters`, or
@@ -1353,9 +1353,10 @@ disaggregation case:
 
 - `--randomize_location_mode blockaligned` places each request's blocks at distinct random
   block-aligned offsets in the buffer, like the pages of a paged KV cache.
-- `--efa_check` (on by default for LIBFABRIC) prints a line per row that says whether the EFA
-  RDMA byte counters cover the payload (`RDMA_DIRECT`) or the payload went through host bounce
-  buffers (`BOUNCE_SUSPECTED`).
+- `--efa_check` prints a line per row that says whether the EFA RDMA byte counters cover the
+  payload (`RDMA_DIRECT`) or the payload went through host bounce buffers (`BOUNCE_SUSPECTED`).
+  It is off by default: the line goes into the stats table, and the counters are per host, so
+  other processes' traffic on the same EFA devices adds to them.
 - `--enable_pt --pthr_delay_us N` sets the progress thread's sleep between polls.
 - `--contention` measures how much transfers into the decode side's HBM stretch an HBM-bound
   kernel running there (see [Decode-Interference Test](#decode-interference-test-neuron)).

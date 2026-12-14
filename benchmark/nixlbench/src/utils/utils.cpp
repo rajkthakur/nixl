@@ -162,7 +162,7 @@ NB_ARG_STRING(mode, XFERBENCH_MODE_SG, "MODE: SG (Single GPU per proc), MG (Mult
 NB_ARG_STRING(op_type, XFERBENCH_OP_WRITE, "Op type: READ, WRITE, QUERY");
 NB_ARG_BOOL(check_consistency, false, "Enable Consistency Check");
 NB_ARG_BOOL(efa_check,
-            true,
+            false,
             "LIBFABRIC: read the EFA device counters around every row and report whether the "
             "RDMA byte counters cover the payload (no host bounce buffer)");
 // Decode-interference test (--contention)
@@ -481,7 +481,7 @@ std::string xferBenchConfig::scheme = "";
 std::string xferBenchConfig::mode = "";
 std::string xferBenchConfig::op_type = "";
 bool xferBenchConfig::check_consistency = false;
-bool xferBenchConfig::efa_check = true;
+bool xferBenchConfig::efa_check = false;
 bool xferBenchConfig::contention = false;
 std::string xferBenchConfig::load_neff = "";
 std::string xferBenchConfig::load_cores = "";
