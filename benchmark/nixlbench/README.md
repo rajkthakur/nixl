@@ -1345,6 +1345,47 @@ docker run -it \
 - Test read operations: `--op_type READ`
 - Validate data consistency: `--check_consistency`
 
+### Neuron: P/D KV Transfer Sweep and Decode Interference
+
+On Trainium, `--initiator_seg_type VRAM --target_seg_type VRAM --backend LIBFABRIC` moves data
+from device HBM to device HBM with EFA RDMA. Options for the prefill/decode (P/D)
+disaggregation case:
+
+- `--randomize_location_mode blockaligned` places each request's blocks at distinct random
+  block-aligned offsets in the buffer, like the pages of a paged KV cache.
+- `--efa_check` (on by default for LIBFABRIC) prints a line per row that says whether the EFA
+  RDMA byte counters cover the payload (`RDMA_DIRECT`) or the payload went through host bounce
+  buffers (`BOUNCE_SUSPECTED`).
+- `--enable_pt --pthr_delay_us N` sets the progress thread's sleep between polls.
+- `--contention` measures how much transfers into the decode side's HBM stretch an HBM-bound
+  kernel running there (see [Decode-Interference Test](#decode-interference-test-neuron)).
+  `contrib/neuron/gen_hbm_load_neff.py` builds the stand-in NEFF, and `<neff>.json` with the
+  bytes each execution moves, for the HBM utilization columns. nixlbench needs the Neuron
+  runtime headers at build time for `--contention` (`-Dneuron_inc_path`, default
+  `/opt/aws/neuron/include`).
+
+```bash
+# Decode stand-in: stream 128 MiB of HBM through SBUF 8 times per execution (needs NKI, and
+# neuronx-cc on PATH; --target names the generation, else NKI asks neuron-ls)
+NEURON_RT_VISIBLE_CORES=0 NEURON_LOGICAL_NC_CONFIG=1 python3 contrib/neuron/gen_hbm_load_neff.py \
+  --out /tmp/hbm_load --mib 128 --mode read --passes 8 --no-dce --tile 4096 --dge hwdge \
+  --alt-engines --target trn2
+
+# Sweep, 4 KiB to 4 MiB pages, 64 random pages per request (run on both instances)
+export NEURON_RT_MAP_HBM=1 NEURON_LOGICAL_NC_CONFIG=1 FI_EFA_USE_DEVICE_RDMA=1
+NEURON_RT_VISIBLE_CORES=0 nixlbench --etcd_endpoints http://127.0.0.1:2379 --backend LIBFABRIC \
+  --initiator_seg_type VRAM --target_seg_type VRAM --op_type WRITE --enable_pt \
+  --start_block_size 4096 --max_block_size 4194304 --start_batch_size 64 --max_batch_size 64 \
+  --randomize_location_mode blockaligned --check_consistency
+
+# Decode interference: the target runs the NEFF on cores 0-7; ITL reported for core 0
+NEURON_RT_VISIBLE_CORES=0-7 nixlbench --etcd_endpoints http://127.0.0.1:2379 \
+  --etcd_barrier_poll_ms 10 --backend LIBFABRIC --initiator_seg_type VRAM \
+  --target_seg_type VRAM --op_type WRITE --enable_pt --contention \
+  --load_neff /tmp/hbm_load.neff --load_cores 0-7 --itl_core 0 \
+  --start_block_size 4096 --max_block_size 4194304 --pipeline_depth 4 --contention_out /tmp/itl
+```
+
 ## Troubleshooting
 
 ### Common Build Issues
