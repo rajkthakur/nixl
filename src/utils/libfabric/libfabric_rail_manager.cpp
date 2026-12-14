@@ -283,6 +283,19 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
                      "provider is \""
                   << topology->getProviderName() << "\" and no PCIe bus data is available";
         dram_rail_selection_policy_ = std::make_unique<nixlLibfabricAllRailSelectionPolicy>();
+    } else if (topology->getAllDevices().size() > 1 && topology->getTotalNicCount() > 0 &&
+               topology->getAvgNicUpstreamBandwidth() == 0) {
+        // Not an error: some instances' EFA devices report no PCIe link speed (hwloc 0; on
+        // trn2.48xl sysfs current_link_speed reads "Unknown"), so no rail limit is recommended
+        NIXL_INFO << "Using default (all) rail selection policy for DRAM memory type: the "
+                  << topology->getProviderName() << " devices report no PCIe link speed";
+        std::string max_bw;
+        if (LibfabricUtils::getCustomStringParam(custom_params, "max_bw_per_dram_seg", max_bw) ==
+            NIXL_SUCCESS) {
+            NIXL_WARN << "Ignoring max_bw_per_dram_seg (" << max_bw
+                      << "): not supported when the devices report no PCIe link speed";
+        }
+        dram_rail_selection_policy_ = std::make_unique<nixlLibfabricAllRailSelectionPolicy>();
     } else {
         // get bandwidth/rail limit from user or compute it, then select policy
         size_t max_bw = 0;
