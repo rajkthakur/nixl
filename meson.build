@@ -448,14 +448,19 @@ etcd_dep = dependency('etcd-cpp-api', required : false)
 etcd_inc_path = get_option('etcd_inc_path')
 etcd_lib_path = get_option('etcd_lib_path')
 if not etcd_dep.found() and etcd_lib_path != ''
-    etcd_lib = cpp.find_library('etcd-cpp-api', dirs: etcd_lib_path)
-    if etcd_lib.found()
-        if cpp.has_header('etcd/Client.hpp', args : '-I' + etcd_inc_path)
-            etcd_inc = include_directories(etcd_inc_path, is_system: true)
-            etcd_dep = declare_dependency(
-                        include_directories : etcd_inc,
-                        dependencies : etcd_lib)
-        endif
+    # A -DBUILD_ETCD_CORE_ONLY=ON build installs libetcd-cpp-api-core and no etcd/Client.hpp.
+    etcd_lib = cpp.find_library('etcd-cpp-api', dirs: etcd_lib_path, required: false)
+    if not etcd_lib.found()
+        etcd_lib = cpp.find_library('etcd-cpp-api-core', dirs: etcd_lib_path, required: false)
+    endif
+    if not etcd_lib.found()
+        error('Neither libetcd-cpp-api nor libetcd-cpp-api-core found in etcd_lib_path ' + etcd_lib_path)
+    endif
+    if cpp.has_header('etcd/SyncClient.hpp', args : '-I' + etcd_inc_path)
+        etcd_inc = include_directories(etcd_inc_path, is_system: true)
+        etcd_dep = declare_dependency(
+                    include_directories : etcd_inc,
+                    dependencies : etcd_lib)
     endif
 endif
 
