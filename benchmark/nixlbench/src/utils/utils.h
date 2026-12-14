@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <optional>
+#include <random>
 #include <nixl_types.h>
 #include <toml++/toml.hpp>
 #include <utils/common/nixl_time.h>
@@ -189,6 +190,21 @@ public:
     static std::string mode;
     static std::string op_type;
     static bool check_consistency;
+    static bool efa_check;
+    static bool contention;
+    static std::string load_neff;
+    static std::string load_cores;
+    static int itl_core;
+    static uint64_t load_hbm_bytes;
+    static uint32_t hbm_peak_gbps;
+    static int cores_per_chip;
+    static uint32_t util_target_pct;
+    static int contention_pairs;
+    static uint32_t contention_block_ms;
+    static uint32_t contention_settle_ms;
+    static uint64_t contention_batch_bytes;
+    static bool contention_notif;
+    static std::string contention_out;
     static size_t total_buffer_size;
     static bool recreate_xfer;
     static int num_initiator_dev;
@@ -204,9 +220,11 @@ public:
     static int num_threads;
     static bool enable_pt;
     static size_t progress_threads;
+    static uint64_t pthr_delay_us;
     static std::string device_list;
     static std::string etcd_endpoints;
     static int etcd_barrier_poll_ms;
+    static uint32_t etcd_recv_timeout_s;
     static std::string asio_address; // IPv4
     static uint16_t asio_port;
     static uint32_t asio_recv_timeout_s; // Seconds
@@ -501,6 +519,12 @@ public:
     printStatsHeader();
     static void
     printStats(bool is_target, size_t block_size, size_t batch_size, xferBenchStats stats);
+
+    // Block indices for --randomize_location_mode=blockaligned on a network backend: n indices
+    // into a buffer of n_blocks blocks, drawn from rng. They are distinct while n <= n_blocks;
+    // past that, every further n_blocks indices are a fresh permutation.
+    static std::vector<size_t>
+    randomBlockOrder(size_t n_blocks, size_t n, std::mt19937_64 &rng);
 };
 
 #endif

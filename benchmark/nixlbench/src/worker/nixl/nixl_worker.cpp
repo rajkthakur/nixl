@@ -17,9 +17,12 @@
 
 #include "worker/nixl/nixl_worker.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 /* CUDA/HIP: include only via headers that load toml++ before HIP (see utils.h).
@@ -28,11 +31,16 @@
 #include <filesystem>
 #include <iomanip>
 #include "kernels/nixlbench_device_launch.cuh"
+#include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <tuple>
+#include "utils/efa_counters.h"
 #include "utils/neuron.h"
+#include "utils/neuron_load.h"
 #include "utils/memos_key.h"
 #include "utils/scope_guard.h"
 #include "utils/utils.h"
@@ -154,7 +162,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     std::string backend_name;
     nixl_b_params_t backend_params;
     bool enable_pt = xferBenchConfig::enable_pt;
-    nixl_thread_sync_t sync_mode = xferBenchConfig::num_threads > 1 ?
+    // --contention drains notifications and posts background requests on threads of its own,
+    // so it needs the locking mode too.
+    nixl_thread_sync_t sync_mode =
+        (xferBenchConfig::num_threads > 1 || xferBenchConfig::contention) ?
         nixl_thread_sync_t::NIXL_THREAD_SYNC_RW :
         nixl_thread_sync_t::NIXL_THREAD_SYNC_DEFAULT;
     char hostname[256];
@@ -166,6 +177,7 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     nixlAgentConfig dev_meta;
     dev_meta.useProgThread = enable_pt;
     dev_meta.syncMode = sync_mode;
+    dev_meta.pthrDelay = xferBenchConfig::pthr_delay_us;
 
     agent = new nixlAgent(name, dev_meta);
 
@@ -2999,4 +3011,658 @@ xferBenchNixlWorker::releaseMemView(nixlMemViewH &mvh) {
         agent->releaseMemView(mvh);
         mvh = nullptr;
     }
+}
+
+/**********
+ * --contention: decode-interference test
+ *
+ * The side whose memory receives the data (target for WRITE, initiator for READ; the decode
+ * side of a P/D pair) runs --load_neff in a loop on --load_cores and records the wall time of
+ * every execution. For each block size the two sides run --contention_pairs A/B pairs of
+ * --contention_block_ms blocks in ABBA order: in A the initiator is idle, in B it keeps
+ * --pipeline_depth requests of --contention_batch_bytes in flight. Both sides meet at a
+ * barrier at each block edge. The loading side reports, per block size, the median over
+ * pairs of the B-vs-A change in p50/p99 execution time on --itl_core, an exact sign-flip
+ * p-value, and chip HBM utilization in each arm.
+ **********/
+namespace {
+
+struct contentionStats {
+    size_t n = 0;
+    double mean = 0, stdev = 0, p50 = 0, p90 = 0, p99 = 0, p999 = 0, max = 0;
+};
+
+contentionStats
+summarizeUs(std::vector<double> v) {
+    contentionStats s;
+    s.n = v.size();
+    if (v.empty()) {
+        return s;
+    }
+    std::sort(v.begin(), v.end());
+    auto pct = [&](double q) {
+        const double idx = q * double(v.size() - 1);
+        const size_t lo = size_t(std::floor(idx)), hi = size_t(std::ceil(idx));
+        return v[lo] + (v[hi] - v[lo]) * (idx - double(lo));
+    };
+    s.p50 = pct(0.50);
+    s.p90 = pct(0.90);
+    s.p99 = pct(0.99);
+    s.p999 = pct(0.999);
+    s.max = v.back();
+    s.mean = std::accumulate(v.begin(), v.end(), 0.0) / double(v.size());
+    double acc = 0;
+    for (double x : v) {
+        acc += (x - s.mean) * (x - s.mean);
+    }
+    s.stdev = v.size() > 1 ? std::sqrt(acc / double(v.size() - 1)) : 0;
+    return s;
+}
+
+double
+medianOf(std::vector<double> v) {
+    if (v.empty()) {
+        return NAN;
+    }
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+// Exact two-sided sign-flip test on paired differences: under "no effect" each difference
+// is as likely + as -. Share of the 2^n sign assignments with |sum| >= the observed |sum|.
+double
+signFlipP(const std::vector<double> &d) {
+    const size_t n = d.size();
+    if (n == 0 || n > 20) {
+        return NAN;
+    }
+    const double obs = std::fabs(std::accumulate(d.begin(), d.end(), 0.0));
+    uint64_t hits = 0;
+    const uint64_t total = uint64_t(1) << n;
+    for (uint64_t m = 0; m < total; m++) {
+        double s = 0;
+        for (size_t i = 0; i < n; i++) {
+            s += ((m >> i) & 1) ? -d[i] : d[i];
+        }
+        if (std::fabs(s) >= obs - 1e-12) {
+            hits++;
+        }
+    }
+    return double(hits) / double(total);
+}
+
+// Background transfers for a B block: --pipeline_depth requests over slices of the lists,
+// each reposted as soon as it completes, until stop().
+class backgroundTraffic {
+public:
+    backgroundTraffic(nixlAgent *agent, nixl_xfer_op_t op) : agent_(agent), op_(op) {}
+
+    ~backgroundTraffic() {
+        stopLoop();
+        for (auto *r : reqs_) {
+            agent_->releaseXferReq(r);
+        }
+    }
+
+    int
+    start(const std::vector<xferBenchIOV> &local,
+          const std::vector<xferBenchIOV> &remote,
+          size_t depth) {
+        depth = std::max<size_t>(1, std::min(depth, local.size()));
+        const size_t per = local.size() / depth;
+        for (size_t s = 0; s < depth; s++) {
+            std::vector<xferBenchIOV> l(local.begin() + s * per, local.begin() + (s + 1) * per);
+            std::vector<xferBenchIOV> r(remote.begin() + s * per, remote.begin() + (s + 1) * per);
+            nixl_xfer_dlist_t ld(GET_SEG_TYPE(true));
+            nixl_xfer_dlist_t rd(GET_SEG_TYPE(false));
+            iovListToNixlXferDlist(l, ld);
+            iovListToNixlXferDlist(r, rd);
+            // With --contention_notif (the default) every request carries a notification, as in
+            // the sweep, and the target drains them.
+            nixl_opt_args_t params;
+            if (xferBenchConfig::contention_notif) {
+                params.notif = "0xBEEF";
+            }
+            nixlXferReqH *req = nullptr;
+            const nixl_status_t rc = agent_->createXferReq(op_, ld, rd, "target", req, &params);
+            if (rc != NIXL_SUCCESS) {
+                std::cerr << "contention: createXferReq failed: " << nixlEnumStrings::statusStr(rc)
+                          << std::endl;
+                return -1;
+            }
+            reqs_.push_back(req);
+            uint64_t bytes = 0;
+            for (const auto &iov : l) {
+                bytes += iov.len;
+            }
+            bytes_per_req_.push_back(bytes);
+        }
+        efa_before_ = xferBenchEfa::read();
+        t0_ = neuronLoad::nowNs();
+        th_ = std::thread([this] { loop(); });
+        return 0;
+    }
+
+    // Stops posting, waits for the requests in flight, and returns
+    // {bytes, seconds, path verdict for the CSV, one-line EFA description}.
+    void
+    stop(uint64_t &bytes, double &secs, std::string &path, std::string &efa_line) {
+        stopLoop();
+        bytes = bytes_;
+        secs = double(t1_ - t0_) / 1e9;
+        const auto d = xferBenchEfa::diff(efa_before_, xferBenchEfa::read());
+        const bool is_write = op_ == NIXL_WRITE;
+        path = xferBenchEfa::verdict(d, true, is_write, bytes) +
+            "|retrans_pkts=" + std::to_string(d.retrans_pkts) +
+            "|rx_drops=" + std::to_string(d.rx_drops);
+        if (failed_) {
+            path = "TRANSFER_FAILED|" + path;
+        }
+        efa_line = xferBenchEfa::describe(d, true, is_write, bytes);
+    }
+
+    bool
+    failed() const {
+        return failed_.load();
+    }
+
+private:
+    void
+    stopLoop() {
+        stop_ = true;
+        if (th_.joinable()) {
+            th_.join();
+        }
+    }
+
+    // Posts reqs_[s]; returns false (and sets failed_) on an error.
+    bool
+    post(size_t s, std::vector<bool> &in_flight, size_t &n_in_flight) {
+        const nixl_status_t rc = agent_->postXferReq(reqs_[s]);
+        if (rc == NIXL_IN_PROG) {
+            in_flight[s] = true;
+            n_in_flight++;
+            return true;
+        }
+        if (rc == NIXL_SUCCESS) {
+            bytes_ += bytes_per_req_[s]; // done already; reposted on the next pass
+            return true;
+        }
+        std::cerr << "contention: postXferReq failed: " << nixlEnumStrings::statusStr(rc)
+                  << std::endl;
+        failed_ = true;
+        return false;
+    }
+
+    void
+    loop() {
+        std::vector<bool> in_flight(reqs_.size(), false);
+        size_t n_in_flight = 0;
+        for (size_t s = 0; s < reqs_.size(); s++) {
+            if (!post(s, in_flight, n_in_flight)) {
+                break;
+            }
+        }
+        while (!failed_ && (!stop_.load(std::memory_order_relaxed) || n_in_flight > 0)) {
+            for (size_t s = 0; s < reqs_.size(); s++) {
+                if (in_flight[s]) {
+                    const nixl_status_t rc = agent_->getXferStatus(reqs_[s]);
+                    if (rc == NIXL_IN_PROG) {
+                        continue;
+                    }
+                    in_flight[s] = false;
+                    n_in_flight--;
+                    if (rc != NIXL_SUCCESS) {
+                        std::cerr << "contention: transfer failed: "
+                                  << nixlEnumStrings::statusStr(rc) << std::endl;
+                        failed_ = true;
+                        break;
+                    }
+                    bytes_ += bytes_per_req_[s];
+                }
+                if (stop_.load(std::memory_order_relaxed)) {
+                    continue;
+                }
+                if (!post(s, in_flight, n_in_flight)) {
+                    break;
+                }
+            }
+        }
+        t1_ = neuronLoad::nowNs();
+    }
+
+    nixlAgent *agent_;
+    nixl_xfer_op_t op_;
+    std::vector<nixlXferReqH *> reqs_;
+    std::vector<uint64_t> bytes_per_req_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> failed_{false};
+    uint64_t bytes_ = 0;
+    int64_t t0_ = 0, t1_ = 0;
+    xferBenchEfa::snapshot efa_before_;
+    std::thread th_;
+};
+
+std::string
+sizeStr(size_t b) {
+    if (b >= (size_t(1) << 20) && b % (size_t(1) << 20) == 0) {
+        return std::to_string(b >> 20) + "M";
+    }
+    if (b >= 1024 && b % 1024 == 0) {
+        return std::to_string(b >> 10) + "K";
+    }
+    return std::to_string(b) + "B";
+}
+
+} // namespace
+
+int
+xferBenchNixlWorker::runContention(const listMaker &make_lists) {
+    const bool is_write = xferBenchConfig::op_type == XFERBENCH_OP_WRITE;
+    const nixl_xfer_op_t xfer_op = is_write ? NIXL_WRITE : NIXL_READ;
+    // The decode side: the one whose HBM the transferred pages land in.
+    const bool loader = is_write ? isTarget() : isInitiator();
+    if (!IS_PAIRWISE_AND_SG() || xferBenchConfig::num_initiator_dev != 1 ||
+        xferBenchConfig::num_target_dev != 1 || xferBenchConfig::num_threads != 1 ||
+        xferBenchConfig::use_device_api ||
+        !(is_write || xferBenchConfig::op_type == XFERBENCH_OP_READ)) {
+        std::cerr << "--contention needs one initiator, one target, --num_threads 1, READ or "
+                     "WRITE, and no --use_device_api"
+                  << std::endl;
+        return -1;
+    }
+    const int peer = isInitiator() ? 1 : 0;
+    const int loader_rank = is_write ? 1 : 0;
+
+    // The target drains notifications for the whole test.
+    std::atomic<bool> drain_stop{false};
+    std::atomic<uint64_t> notifs_seen{0};
+    std::thread drain;
+    if (isTarget()) {
+        drain = std::thread([&] {
+            while (!drain_stop.load()) {
+                nixl_notifs_t notifs;
+                if (agent->getNotifs(notifs) == NIXL_SUCCESS) {
+                    for (const auto &kv : notifs) {
+                        notifs_seen += kv.second.size();
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        });
+    }
+    auto drain_guard = make_scope_guard([&] {
+        drain_stop = true;
+        if (drain.joinable()) {
+            drain.join();
+        }
+    });
+
+    // Start the load on the decode side; both sides learn whether it worked.
+    neuronLoad load;
+    double hbm_bytes = 0;
+    size_t itl_idx = 0;
+    int ok = 1;
+    if (loader) {
+        if (xferBenchConfig::load_neff.empty()) {
+            std::cerr << "--contention needs --load_neff" << std::endl;
+            ok = 0;
+        } else if (load.load(xferBenchConfig::load_neff,
+                             parseCoreList(xferBenchConfig::load_cores)) != 0) {
+            ok = 0;
+        } else {
+            hbm_bytes =
+                neuronNeffHbmBytes(xferBenchConfig::load_neff, xferBenchConfig::load_hbm_bytes);
+            const auto &cores = load.cores();
+            const auto it = std::find(cores.begin(), cores.end(), xferBenchConfig::itl_core);
+            if (it == cores.end()) {
+                std::cout << "--itl_core " << xferBenchConfig::itl_core
+                          << " is not a load core; using core " << cores.front() << std::endl;
+            } else {
+                itl_idx = size_t(it - cores.begin());
+            }
+            if (hbm_bytes <= 0) {
+                std::cout << "HBM bytes per execution unknown (--load_hbm_bytes or "
+                             "<load_neff>.json); utilization not reported"
+                          << std::endl;
+            }
+            if (load.start() != 0) {
+                ok = 0;
+            }
+        }
+        if (rt->sendInt(&ok, peer) != 0) {
+            ok = 0;
+        }
+    } else {
+        // Loading a NEFF on several cores can take minutes, longer than one receive waits
+        // (--etcd_recv_timeout_s, --asio_recv_timeout_s), so keep receiving for up to 30 min.
+        // An attempt that fails at once is a broken runtime, not a timeout, and ends the wait.
+        using clock = std::chrono::steady_clock;
+        const auto deadline = clock::now() + std::chrono::minutes(30);
+        ok = 0;
+        int rc = -1;
+        while (rc != 0 && !signaled() && clock::now() < deadline) {
+            const auto attempt = clock::now();
+            try {
+                rc = rt->recvInt(&ok, peer);
+            }
+            catch (const std::exception &e) {
+                std::cerr << "contention: waiting for the load to start: " << e.what() << std::endl;
+                rc = -1;
+            }
+            if (rc != 0 && clock::now() - attempt < std::chrono::seconds(1)) {
+                break;
+            }
+        }
+        if (rc != 0) {
+            ok = 0;
+        }
+    }
+    if (!ok) {
+        std::cerr << "contention: the load did not start" << std::endl;
+        return -1;
+    }
+
+    struct blockRec {
+        size_t page;
+        int pair;
+        char arm;
+        int64_t t0, t1;
+        double bg_gbps;
+        std::string path;
+    };
+
+    std::vector<blockRec> blocks;
+    std::vector<size_t> pages;
+    for (size_t bs = xferBenchConfig::start_block_size; bs <= xferBenchConfig::max_block_size;
+         bs *= 2) {
+        pages.push_back(bs);
+    }
+    const size_t depth = size_t(std::max(1, xferBenchConfig::pipeline_depth));
+    const int64_t settle_ns = int64_t(xferBenchConfig::contention_settle_ms) * 1000000;
+    const int64_t block_ns = int64_t(xferBenchConfig::contention_block_ms) * 1000000;
+    int ret = 0;
+
+    for (size_t P : pages) {
+        const size_t per_req = std::max<size_t>(1, xferBenchConfig::contention_batch_bytes / P);
+        auto local = make_lists(P, per_req * depth);
+        auto remote = exchangeIOV(local, P);
+        for (int pr = 0; pr < xferBenchConfig::contention_pairs && ret == 0; pr++) {
+            // ABBA: even pairs run A then B, odd pairs B then A, so slow drift cancels.
+            const std::string order = pr % 2 == 0 ? "AB" : "BA";
+            for (char arm : order) {
+                if (synchronize() != 0) {
+                    ret = -1;
+                    break;
+                }
+                std::unique_ptr<backgroundTraffic> bg;
+                if (isInitiator() && arm == 'B') {
+                    bg = std::make_unique<backgroundTraffic>(agent, xfer_op);
+                    if (bg->start(local[0], remote[0], depth) != 0) {
+                        ret = -1;
+                    }
+                }
+                int64_t t0 = 0, t1 = 0;
+                if (loader) {
+                    t0 = neuronLoad::nowNs() + settle_ns;
+                    t1 = t0 + block_ns;
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(t1 - neuronLoad::nowNs()));
+                }
+                uint64_t bytes = 0;
+                double secs = 0;
+                std::string path = "-", efa_line;
+                // READ: the decode side moves the data itself and stops at its window's end.
+                if (bg && loader) {
+                    bg->stop(bytes, secs, path, efa_line);
+                }
+                if (synchronize() != 0) {
+                    ret = -1;
+                }
+                // WRITE: the initiator stops once the decode side has closed its window.
+                if (bg && !loader) {
+                    bg->stop(bytes, secs, path, efa_line);
+                }
+                if (bg && bg->failed()) {
+                    ret = -1;
+                }
+                double gbps = secs > 0 ? double(bytes) / secs / 1e9 : 0;
+                if (isInitiator() && arm == 'B') {
+                    std::cout << "contention bg " << sizeStr(P) << " pair " << pr << ": "
+                              << std::fixed << std::setprecision(2) << gbps << " GB/s; " << efa_line
+                              << std::endl;
+                }
+                if (arm == 'B' && is_write) {
+                    // The initiator tells the decode side what the B block moved.
+                    char msg[512] = {};
+                    if (isInitiator()) {
+                        snprintf(msg, sizeof(msg), "%.6f %s", gbps, path.c_str());
+                        if (rt->sendChar(msg, sizeof(msg), loader_rank) != 0) {
+                            ret = -1;
+                        }
+                    } else {
+                        if (rt->recvChar(msg, sizeof(msg), peer) != 0) {
+                            ret = -1;
+                        }
+                        char p[480] = {};
+                        if (sscanf(msg, "%lf %479s", &gbps, p) == 2) {
+                            path = p;
+                        }
+                    }
+                }
+                if (loader) {
+                    blocks.push_back({P, pr, arm, t0, t1, gbps, path});
+                    std::cout << "contention block " << sizeStr(P) << " pair " << pr << " arm "
+                              << arm;
+                    if (arm == 'B') {
+                        std::cout << " bg " << std::fixed << std::setprecision(2) << gbps
+                                  << " GB/s " << path;
+                    }
+                    std::cout << std::endl;
+                }
+                if (ret != 0) {
+                    break;
+                }
+            }
+        }
+        if (ret != 0) {
+            break;
+        }
+    }
+
+    if (isTarget()) {
+        std::cout << "contention: target drained " << notifs_seen.load() << " notifications"
+                  << std::endl;
+    }
+    if (!loader) {
+        return ret;
+    }
+    load.stop();
+    if (load.failed()) {
+        return -1;
+    }
+
+    // Per block: per-core stats and chip HBM throughput summed over the load cores.
+    const auto &cores = load.cores();
+    const int n_chips = std::max(1,
+                                 int((cores.size() + xferBenchConfig::cores_per_chip - 1) /
+                                     xferBenchConfig::cores_per_chip));
+    const double peak = double(xferBenchConfig::hbm_peak_gbps) * n_chips;
+    const std::string out_dir = xferBenchConfig::contention_out;
+    std::ofstream fb, fs;
+    if (!out_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(out_dir, ec);
+        fb.open(out_dir + "/itl_blocks.csv");
+        fs.open(out_dir + "/itl_summary.csv");
+        if (!fb || !fs) {
+            std::cerr << "contention: cannot write to " << out_dir << std::endl;
+        }
+        fb << "bg_page,pair,arm,nc,n,p50_us,p90_us,p99_us,p999_us,max_us,mean_us,std_us,"
+              "chip_hbm_gbps,chip_hbm_util,bg_gbps,bg_path\n";
+        fs << "bg_page,itl_nc,pairs,A_p50_us,B_p50_us,dp50_pct_median,dp50_pct_min,"
+              "dp50_pct_max,p_signflip_p50,A_p99_us,B_p99_us,dp99_pct_median,dp99_pct_min,"
+              "dp99_pct_max,p_signflip_p99,A_jitter_us,B_jitter_us,A_util,B_util,"
+              "util_target_met,bg_gbps_median\n";
+    }
+
+    struct headline {
+        contentionStats itl;
+        double util;
+    };
+
+    std::map<std::tuple<size_t, int, char>, headline> head;
+    for (const auto &b : blocks) {
+        double execs = 0;
+        std::vector<contentionStats> per_core;
+        for (size_t i = 0; i < cores.size(); i++) {
+            per_core.push_back(summarizeUs(load.durationsUs(i, b.t0, b.t1)));
+            execs += double(per_core.back().n);
+        }
+        const double secs = double(b.t1 - b.t0) / 1e9;
+        const double hbm_gbps = hbm_bytes > 0 ? execs * hbm_bytes / secs / 1e9 : NAN;
+        const double util = hbm_gbps / peak;
+        for (size_t i = 0; i < cores.size(); i++) {
+            const auto &s = per_core[i];
+            if (fb.is_open()) {
+                char line[512];
+                snprintf(line,
+                         sizeof(line),
+                         "%zu,%d,%c,%d,%zu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.4f,%.3f,%s\n",
+                         b.page,
+                         b.pair,
+                         b.arm,
+                         cores[i],
+                         s.n,
+                         s.p50,
+                         s.p90,
+                         s.p99,
+                         s.p999,
+                         s.max,
+                         s.mean,
+                         s.stdev,
+                         hbm_gbps,
+                         util,
+                         b.bg_gbps,
+                         b.path.c_str());
+                fb << line;
+            }
+        }
+        head[{b.page, b.pair, b.arm}] = {per_core[itl_idx], util};
+    }
+
+    const int pairs = xferBenchConfig::contention_pairs;
+    const double util_target = xferBenchConfig::util_target_pct / 100.0;
+    char line[1024];
+    snprintf(line,
+             sizeof(line),
+             "==== Decode ITL, core %d, %d A/B pairs x %u ms, HBM peak %.0f GB/s ====",
+             cores[itl_idx],
+             pairs,
+             xferBenchConfig::contention_block_ms,
+             peak);
+    std::cout << line << std::endl;
+    snprintf(line,
+             sizeof(line),
+             "%-6s %10s %10s %24s %7s %10s %10s %24s %7s %7s %7s %8s",
+             "page",
+             "A_p50_us",
+             "B_p50_us",
+             "dp50% med [min, max]",
+             "p",
+             "A_p99_us",
+             "B_p99_us",
+             "dp99% med [min, max]",
+             "p",
+             "A_util",
+             "B_util",
+             "bg_GB/s");
+    std::cout << line << std::endl;
+    for (size_t P : pages) {
+        std::vector<double> d50, d99, a50, b50, a99, b99, aj, bj, au, bu, bg;
+        for (int pr = 0; pr < pairs; pr++) {
+            const auto it_a = head.find({P, pr, 'A'}), it_b = head.find({P, pr, 'B'});
+            if (it_a == head.end() || it_b == head.end()) {
+                continue;
+            }
+            const auto &A = it_a->second, &B = it_b->second;
+            d50.push_back((B.itl.p50 - A.itl.p50) / A.itl.p50 * 100);
+            d99.push_back((B.itl.p99 - A.itl.p99) / A.itl.p99 * 100);
+            a50.push_back(A.itl.p50);
+            b50.push_back(B.itl.p50);
+            a99.push_back(A.itl.p99);
+            b99.push_back(B.itl.p99);
+            aj.push_back(A.itl.p99 - A.itl.p50);
+            bj.push_back(B.itl.p99 - B.itl.p50);
+            au.push_back(A.util);
+            bu.push_back(B.util);
+        }
+        if (d50.empty()) {
+            continue;
+        }
+        for (const auto &b : blocks) {
+            if (b.page == P && b.arm == 'B') {
+                bg.push_back(b.bg_gbps);
+            }
+        }
+        const double pf50 = signFlipP(d50), pf99 = signFlipP(d99);
+        const auto [min50, max50] = std::minmax_element(d50.begin(), d50.end());
+        const auto [min99, max99] = std::minmax_element(d99.begin(), d99.end());
+        const bool met = medianOf(au) >= util_target;
+        if (fs.is_open()) {
+            snprintf(line,
+                     sizeof(line),
+                     "%zu,%d,%zu,%.2f,%.2f,%.3f,%.3f,%.3f,%.4f,%.2f,%.2f,%.3f,%.3f,%.3f,%.4f,%.2f,"
+                     "%.2f,%.4f,%.4f,%d,%.3f\n",
+                     P,
+                     cores[itl_idx],
+                     d50.size(),
+                     medianOf(a50),
+                     medianOf(b50),
+                     medianOf(d50),
+                     *min50,
+                     *max50,
+                     pf50,
+                     medianOf(a99),
+                     medianOf(b99),
+                     medianOf(d99),
+                     *min99,
+                     *max99,
+                     pf99,
+                     medianOf(aj),
+                     medianOf(bj),
+                     medianOf(au),
+                     medianOf(bu),
+                     met ? 1 : 0,
+                     medianOf(bg));
+            fs << line;
+        }
+        snprintf(line,
+                 sizeof(line),
+                 "%-6s %10.1f %10.1f %+8.2f [%+6.2f, %+6.2f] %7.3f %10.1f %10.1f %+8.2f [%+6.2f, "
+                 "%+6.2f] %7.3f %6.1f%% %6.1f%% %8.2f%s",
+                 sizeStr(P).c_str(),
+                 medianOf(a50),
+                 medianOf(b50),
+                 medianOf(d50),
+                 *min50,
+                 *max50,
+                 pf50,
+                 medianOf(a99),
+                 medianOf(b99),
+                 medianOf(d99),
+                 *min99,
+                 *max99,
+                 pf99,
+                 medianOf(au) * 100,
+                 medianOf(bu) * 100,
+                 medianOf(bg),
+                 met ? "" : "  <-- arm A below the HBM utilization target");
+        std::cout << line << std::endl;
+    }
+    if (!out_dir.empty()) {
+        std::cout << "contention: wrote " << out_dir << "/itl_blocks.csv and itl_summary.csv"
+                  << std::endl;
+    }
+    return ret;
 }

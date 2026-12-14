@@ -39,6 +39,7 @@
 
 #include "runtime/etcd/etcd_rt.h"
 #include "utils/neuron.h"
+#include "utils/neuron_load.h"
 #include "utils/utils.h"
 
 namespace {
@@ -160,6 +161,41 @@ NB_ARG_STRING(scheme, XFERBENCH_SCHEME_PAIRWISE, "Scheme: pairwise, manytoone, o
 NB_ARG_STRING(mode, XFERBENCH_MODE_SG, "MODE: SG (Single GPU per proc), MG (Multi GPU per proc)");
 NB_ARG_STRING(op_type, XFERBENCH_OP_WRITE, "Op type: READ, WRITE, QUERY");
 NB_ARG_BOOL(check_consistency, false, "Enable Consistency Check");
+NB_ARG_BOOL(efa_check,
+            true,
+            "LIBFABRIC: read the EFA device counters around every row and report whether the "
+            "RDMA byte counters cover the payload (no host bounce buffer)");
+// Decode-interference test (--contention)
+NB_ARG_BOOL(contention,
+            false,
+            "Run the decode-interference test instead of the sweep: the side whose memory "
+            "receives the data (target for WRITE, initiator for READ) runs --load_neff in a "
+            "loop on --load_cores, and the initiator alternates idle (A) and background "
+            "transfer (B) blocks; reports the change in per-execution time on --itl_core");
+NB_ARG_STRING(load_neff, "", "--contention: NEFF to run in a loop (the decode stand-in)");
+NB_ARG_STRING(load_cores,
+              "",
+              "--contention: NeuronCores for the load among the visible ones, e.g. 0-7 "
+              "(default all visible)");
+NB_ARG_INT32(itl_core, 0, "--contention: core whose execution time is reported as ITL");
+NB_ARG_UINT64(load_hbm_bytes,
+              0,
+              "--contention: HBM bytes per execution (default: hbm_bytes in <load_neff>.json)");
+NB_ARG_UINT32(hbm_peak_gbps, 2900, "--contention: HBM peak per chip in GB/s (Trn2 2900)");
+NB_ARG_INT32(cores_per_chip, 8, "--contention: NeuronCores per chip, for chip HBM utilization");
+NB_ARG_UINT32(util_target_pct, 80, "--contention: HBM utilization arm A should reach, in %");
+NB_ARG_INT32(contention_pairs, 6, "--contention: A/B block pairs per block size (ABBA order)");
+NB_ARG_UINT32(contention_block_ms, 10000, "--contention: measured time per block, in ms");
+NB_ARG_UINT32(contention_settle_ms, 1000, "--contention: unmeasured lead-in per block, in ms");
+NB_ARG_UINT64(contention_batch_bytes,
+              16777216,
+              "--contention: bytes per background request (blocks = this / block size); "
+              "--pipeline_depth requests stay in flight");
+NB_ARG_BOOL(contention_notif,
+            true,
+            "--contention: send a notification with every background request, as the sweep "
+            "does; 0 sends the background WRITEs/READs without one");
+NB_ARG_STRING(contention_out, "", "--contention: directory for itl_blocks.csv and itl_summary.csv");
 NB_ARG_UINT64(total_buffer_size,
               8LL * 1024 * (1 << 20),
               "Total buffer size across device for each process");
@@ -190,6 +226,10 @@ NB_ARG_INT32(num_initiator_dev, 1, "Number of device in initiator process");
 NB_ARG_INT32(num_target_dev, 1, "Number of device in target process");
 NB_ARG_BOOL(enable_pt, false, "Enable Progress Thread (only used with nixl worker)");
 NB_ARG_UINT64(progress_threads, 0, "Number of progress threads");
+NB_ARG_UINT64(pthr_delay_us,
+              0,
+              "Progress thread sleep between polls, in us (nixlAgentConfig::pthrDelay); 0 does "
+              "not sleep. Needs --enable_pt (only used with nixl worker)");
 NB_ARG_BOOL(enable_vmm, false, "Enable VMM memory allocation for VRAM buffers");
 NB_ARG_BOOL(vmm_gdr_capable, true, "Set gpuDirectRDMACapable for non-localized VMM allocations");
 NB_ARG_INT32(use_localized,
@@ -229,6 +269,11 @@ NB_ARG_INT32(etcd_barrier_poll_ms,
              "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
              "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
              "The barrier timeout does not depend on it.");
+NB_ARG_UINT32(etcd_recv_timeout_s,
+              180,
+              "Seconds the ETCD runtime waits for each message from another rank, and for "
+              "the other rank to acknowledge a message it sent. It checks every 3 s. Raise it "
+              "when one rank's setup takes longer than the other's");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -436,6 +481,21 @@ std::string xferBenchConfig::scheme = "";
 std::string xferBenchConfig::mode = "";
 std::string xferBenchConfig::op_type = "";
 bool xferBenchConfig::check_consistency = false;
+bool xferBenchConfig::efa_check = true;
+bool xferBenchConfig::contention = false;
+std::string xferBenchConfig::load_neff = "";
+std::string xferBenchConfig::load_cores = "";
+int xferBenchConfig::itl_core = 0;
+uint64_t xferBenchConfig::load_hbm_bytes = 0;
+uint32_t xferBenchConfig::hbm_peak_gbps = 2900;
+int xferBenchConfig::cores_per_chip = 8;
+uint32_t xferBenchConfig::util_target_pct = 80;
+int xferBenchConfig::contention_pairs = 6;
+uint32_t xferBenchConfig::contention_block_ms = 10000;
+uint32_t xferBenchConfig::contention_settle_ms = 1000;
+uint64_t xferBenchConfig::contention_batch_bytes = 16777216;
+bool xferBenchConfig::contention_notif = true;
+std::string xferBenchConfig::contention_out = "";
 size_t xferBenchConfig::total_buffer_size = 0;
 bool xferBenchConfig::recreate_xfer = false;
 int xferBenchConfig::num_initiator_dev = 0;
@@ -451,6 +511,7 @@ int xferBenchConfig::warmup_iter = 0;
 int xferBenchConfig::num_threads = 0;
 bool xferBenchConfig::enable_pt = false;
 size_t xferBenchConfig::progress_threads = 0;
+uint64_t xferBenchConfig::pthr_delay_us = 0;
 bool xferBenchConfig::enable_vmm = false;
 bool xferBenchConfig::vmm_gdr_capable = true;
 int xferBenchConfig::use_localized = -1;
@@ -458,6 +519,7 @@ bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
 int xferBenchConfig::etcd_barrier_poll_ms = 3000;
+uint32_t xferBenchConfig::etcd_recv_timeout_s = 180;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
 std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
@@ -795,6 +857,7 @@ xferBenchConfig::loadParams(void) {
         backend_mems = discoverPluginMems(backend);
         enable_pt = NB_ARG(enable_pt);
         progress_threads = NB_ARG(progress_threads);
+        pthr_delay_us = NB_ARG(pthr_delay_us);
         device_list = NB_ARG(device_list);
         enable_vmm = NB_ARG(enable_vmm);
         vmm_gdr_capable = NB_ARG(vmm_gdr_capable);
@@ -989,6 +1052,47 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
     check_consistency = NB_ARG(check_consistency);
+    efa_check = NB_ARG(efa_check);
+    contention = NB_ARG(contention);
+    load_neff = NB_ARG(load_neff);
+    load_cores = NB_ARG(load_cores);
+    itl_core = NB_ARG(itl_core);
+    load_hbm_bytes = NB_ARG(load_hbm_bytes);
+    hbm_peak_gbps = NB_ARG(hbm_peak_gbps);
+    cores_per_chip = NB_ARG(cores_per_chip);
+    util_target_pct = NB_ARG(util_target_pct);
+    contention_pairs = NB_ARG(contention_pairs);
+    contention_block_ms = NB_ARG(contention_block_ms);
+    contention_settle_ms = NB_ARG(contention_settle_ms);
+    contention_batch_bytes = NB_ARG(contention_batch_bytes);
+    contention_notif = NB_ARG(contention_notif);
+    contention_out = NB_ARG(contention_out);
+    if (contention) {
+        if (worker_type != XFERBENCH_WORKER_NIXL || isStorageBackend()) {
+            std::cerr << "--contention needs the nixl worker and a network backend" << std::endl;
+            return -1;
+        }
+        // signFlipP() enumerates 2^pairs sign assignments.
+        if (contention_pairs < 1 || contention_pairs > 20 || contention_batch_bytes == 0 ||
+            cores_per_chip < 1 || contention_block_ms == 0) {
+            std::cerr << "--contention: need 1 <= contention_pairs <= 20, "
+                         "contention_batch_bytes > 0, cores_per_chip >= 1, "
+                         "contention_block_ms > 0"
+                      << std::endl;
+            return -1;
+        }
+        try {
+            const auto cores = parseCoreList(load_cores);
+            if (std::any_of(cores.begin(), cores.end(), [](int c) { return c < 0; })) {
+                throw std::invalid_argument("negative core");
+            }
+        }
+        catch (const std::exception &) {
+            std::cerr << "--load_cores: expected a list like 0-7 or 0,2,4, got '" << load_cores
+                      << "'" << std::endl;
+            return -1;
+        }
+    }
     if (backend == XFERBENCH_BACKEND_DAOS && daos_mount_path.empty() &&
         (op_type == XFERBENCH_OP_READ || check_consistency)) {
         std::cerr << "DAOS READ and consistency checks require --daos_mount_path" << std::endl;
@@ -1060,6 +1164,11 @@ xferBenchConfig::loadParams(void) {
     // barrier() sees a termination signal only at its next poll
     if (etcd_barrier_poll_ms < 1 || etcd_barrier_poll_ms > 3000) {
         std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
+    etcd_recv_timeout_s = NB_ARG(etcd_recv_timeout_s);
+    if (etcd_recv_timeout_s == 0) {
+        std::cerr << "etcd_recv_timeout_s must be greater than 0" << std::endl;
         return -1;
     }
     asio_address = NB_ARG(asio_address);
@@ -1148,12 +1257,14 @@ xferBenchConfig::loadParams(void) {
                 return -1;
             }
         }
-    } else {
-        if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
-            std::cerr << "Randomization of read/write location is only supported for storage "
-                         "backends. Ignoring randomize_location_mode."
-                      << std::endl;
-        }
+    } else if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE &&
+               randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED) {
+        // Network backends place whole blocks (see createTransferDescLists in main.cpp).
+        std::cerr << "Invalid randomize_location_mode for a network backend: "
+                  << randomize_location_mode << " valid modes are "
+                  << XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE << ", "
+                  << XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED << std::endl;
+        return -1;
     }
 
     // Validate runtime configuration
@@ -1234,19 +1345,21 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
 
+    // Each worker runs 1/workers of the iterations, and blocks above LARGE_BLOCK_SIZE run
+    // 1/large_blk_iter_ftr of them (iterationPlan), so round up to a multiple of the product.
     int partition = (workers * large_blk_iter_ftr);
-    if (num_iter % partition) {
-        num_iter += partition - (num_iter % partition);
-        std::cout << "WARNING: Adjusting num_iter to " << num_iter
-                  << " to allow equal distribution to " << workers << " " << worker_kind
-                  << std::endl;
-    }
-    if (warmup_iter % partition) {
-        warmup_iter += partition - (warmup_iter % partition);
-        std::cout << "WARNING: Adjusting warmup_iter to " << warmup_iter
-                  << " to allow equal distribution to " << workers << " " << worker_kind
-                  << std::endl;
-    }
+    auto round_up = [&](int &iter, const char *name) {
+        if (iter % partition) {
+            iter += partition - (iter % partition);
+            std::cout << "WARNING: Adjusting " << name << " to " << iter << ", a multiple of "
+                      << workers << " " << worker_kind << " x --large_blk_iter_ftr "
+                      << large_blk_iter_ftr << ", so the " << worker_kind
+                      << " split it evenly, also for blocks over 1 MiB (which run 1/"
+                      << large_blk_iter_ftr << " of it)" << std::endl;
+        }
+    };
+    round_up(num_iter, "num_iter");
+    round_up(warmup_iter, "warmup_iter");
     partition = (num_initiator_dev * workers);
     if (total_buffer_size % partition) {
         std::cerr << "Total_buffer_size must be divisible by the product of " << workers << " "
@@ -1291,6 +1404,8 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", etcd_endpoints);
             printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
                         std::to_string(etcd_barrier_poll_ms));
+            printOption("ETCD receive timeout (--etcd_recv_timeout_s=N)",
+                        std::to_string(etcd_recv_timeout_s) + " s");
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
@@ -1307,6 +1422,7 @@ xferBenchConfig::printConfig() {
             backend);
         printOption("Enable pt (--enable_pt=[0,1])", std::to_string(enable_pt));
         printOption("Progress threads (--progress_threads=N)", std::to_string(progress_threads));
+        printOption("Progress thread delay (--pthr_delay_us=N)", std::to_string(pthr_delay_us));
         printOption("Device list (--device_list=dev1,dev2,...)", device_list);
         printOption("Enable VMM (--enable_vmm=[0,1])", std::to_string(enable_vmm));
         printOption("VMM GPUDirect RDMA capable (--vmm_gdr_capable=[0,1])",
@@ -1440,6 +1556,29 @@ xferBenchConfig::printConfig() {
     printOption("Mode (--mode=[SG,MG])", mode);
     printOption("Op type (--op_type=[READ,WRITE,QUERY])", op_type);
     printOption("Check consistency (--check_consistency=[0,1])", std::to_string(check_consistency));
+    if (backend == XFERBENCH_BACKEND_LIBFABRIC) {
+        printOption("EFA path check (--efa_check=[0,1])", std::to_string(efa_check));
+    }
+    if (contention) {
+        printOption("Contention test (--contention)", "on");
+        printOption("Load NEFF (--load_neff)", load_neff);
+        printOption("Load cores (--load_cores)", load_cores.empty() ? "all" : load_cores);
+        printOption("ITL core (--itl_core)", std::to_string(itl_core));
+        printOption("A/B pairs (--contention_pairs)", std::to_string(contention_pairs));
+        printOption("Block ms (--contention_block_ms)", std::to_string(contention_block_ms));
+        printOption("Bytes per bg request (--contention_batch_bytes)",
+                    std::to_string(contention_batch_bytes));
+        printOption("Bg notifications (--contention_notif=[0,1])",
+                    std::to_string(contention_notif));
+    }
+    if (worker_type == XFERBENCH_WORKER_NIXL && !isStorageBackend()) {
+        printOption("Randomize location mode (--randomize_location_mode=[none, blockaligned])",
+                    randomize_location_mode);
+        if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
+            printOption("Randomize location mode seed (--randomize_location_mode_seed=N)",
+                        std::to_string(randomize_location_mode_seed));
+        }
+    }
     printOption("Total buffer size (--total_buffer_size=N)", std::to_string(total_buffer_size));
     printOption("Num initiator dev (--num_initiator_dev=N)", std::to_string(num_initiator_dev));
     printOption("Num target dev (--num_target_dev=N)", std::to_string(num_target_dev));
@@ -1880,6 +2019,20 @@ xferBenchUtils::validateTransfer(bool is_initiator,
     }
 
     return true;
+}
+
+std::vector<size_t>
+xferBenchUtils::randomBlockOrder(size_t n_blocks, size_t n, std::mt19937_64 &rng) {
+    std::vector<size_t> order;
+    order.reserve(n);
+    std::vector<size_t> perm(std::max<size_t>(1, n_blocks));
+    while (order.size() < n) {
+        std::iota(perm.begin(), perm.end(), 0);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        const size_t take = std::min(perm.size(), n - order.size());
+        order.insert(order.end(), perm.begin(), perm.begin() + take);
+    }
+    return order;
 }
 
 void

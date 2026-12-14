@@ -629,6 +629,7 @@ boundaries, large blocks with multiple workers, and phase warning behavior.
 --num_target_dev NUM       # Number of devices in target processes (default: 1)
 --enable_pt                # Enable progress thread (only used with nixl worker)
 --progress_threads NUM     # Number of progress threads (default: 0)
+--pthr_delay_us US         # Progress thread sleep between polls, in us; 0 does not sleep (default: 0, needs --enable_pt)
 --enable_vmm               # Enable VMM memory allocation for VRAM buffers
 --vmm_gdr_capable BOOL     # Set gpuDirectRDMACapable for non-localized VMM(default: true)
 --use_localized DOMAIN     # VMM locality: -1 disabled, 0 domain 0, 1 domain 1; requires --enable_vmm
@@ -653,6 +654,7 @@ devices can differ between the initiator and target processes.
 --asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other, once connected (default: 15)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
 --etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
+--etcd_recv_timeout_s SEC  # Seconds the ETCD runtime waits for each message from another rank, or for its acknowledgment (default: 180)
 ```
 
 With `--runtime_type ETCD`, a rank leaves a barrier at its first poll after the last rank arrives,
@@ -661,6 +663,48 @@ times its own loop after a barrier and Aggregate B/W sums their rates, so the lo
 over the same window, much longer than the interval. Smaller values (e.g. 10) narrow the spread
 but increase load on the etcd server while ranks wait. The barrier timeout does not depend on the
 interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
+
+Ranks also exchange messages through ETCD (for example the metadata and the transfer
+descriptors). The receiver checks for each message every 3 s, and the sender checks every 3 s for
+the acknowledgment, each for up to `--etcd_recv_timeout_s`. Raise it when one rank can spend
+longer than that between two exchanges, as in a slow setup on one side.
+
+#### Decode-Interference Test (Neuron)
+```
+--contention               # Run the decode-interference test instead of the sweep (nixl worker, network backend)
+--load_neff PATH           # NEFF the decode side runs in a loop as the decode stand-in
+--load_cores LIST          # NeuronCores for the load among the visible ones, e.g. 0-7 (default: all visible)
+--itl_core N               # Core whose per-execution time is reported as ITL (default: 0)
+--load_hbm_bytes N         # HBM bytes per execution (default: hbm_bytes in <load_neff>.json)
+--hbm_peak_gbps N          # HBM peak per chip in GB/s, for utilization (default: 2900, Trn2)
+--cores_per_chip N         # NeuronCores per chip, for utilization (default: 8)
+--util_target_pct N        # HBM utilization arm A should reach, in % (default: 80)
+--contention_pairs N       # A/B block pairs per block size, run in ABBA order, 1 to 20 (default: 6)
+--contention_block_ms MS   # Measured time per block (default: 10000)
+--contention_settle_ms MS  # Unmeasured lead-in per block (default: 1000)
+--contention_batch_bytes N # Bytes per background request; --pipeline_depth requests stay in flight (default: 16777216)
+--contention_notif BOOL    # Send a notification with every background request (default: true)
+--contention_out DIR       # Directory for itl_blocks.csv and itl_summary.csv
+```
+
+With `--contention`, the side whose memory receives the data (the target for WRITE, the initiator
+for READ: the decode side of a P/D pair) loads `--load_neff` on `--load_cores` and runs it in a
+loop, one thread per core, recording the time of every execution. For each block size from
+`--start_block_size` to `--max_block_size`, the initiator alternates idle blocks (A) and blocks
+(B) that keep `--pipeline_depth` requests of `--contention_batch_bytes` in flight, and the two
+sides meet at a barrier at every block edge. The decode side prints, per block size, the median
+over pairs of the B-vs-A change in p50 and p99 execution time on `--itl_core`, an exact
+sign-flip p-value for each, the chip HBM utilization in each arm, and the background GB/s and
+EFA path verdict. The target drains notifications on a thread of its own, so the agent runs with
+`NIXL_THREAD_SYNC_RW`. `--contention_notif 0` sends the background requests without
+notifications, and the target reports how many it drained either way.
+
+In SG mode nixlbench scopes each process to one NeuronCore (`NEURON_RT_NUM_CORES=1`) when neither
+`NEURON_RT_NUM_CORES` nor `NEURON_RT_VISIBLE_CORES` is set. With `--contention` it claims cores
+0 to the highest `--load_cores` entry instead, or leaves every core visible when `--load_cores`
+is unset. The transfer buffer stays on the first visible core. Loading a NEFF on several cores
+can take minutes, so the other side waits up to 30 minutes for the load to start. Use
+`--etcd_barrier_poll_ms 10` with ETCD, so both sides leave each block-edge barrier together.
 
 #### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```
@@ -672,8 +716,15 @@ interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
                                   # bytealigned: randomizes the offset per iov scrambling the block order instead of being sequential.
 --randomize_location_mode_seed NUM  # random seed used for randomized location mode (default: 0)
                                     # 0 signals using the random_device for the seed
-
 ```
+
+Network backends take `--randomize_location_mode blockaligned` too (`bytealigned` is storage
+only). There each side places the blocks of a request at distinct random block-aligned offsets
+anywhere in its buffer, as a paged KV cache scatters its pages over the pool, instead of at
+consecutive offsets from the start. The two sides draw different offsets. A nonzero
+`--randomize_location_mode_seed` gives the same offsets on a rerun; with 0 (the default) each
+process draws a seed and prints it. `--check_consistency` checks the destination blocks wherever
+they are.
 
 #### Backend-Specific Options
 
@@ -710,6 +761,20 @@ Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
 --gpunetio_write_stripe MODE # GPUNETIO WRITE distribution: slots (default) or bytes
 --gpunetio_write_stripe_min_bytes N # Minimum bytes per WRITE QP in bytes mode (default: 4194304)
 ```
+
+**LIBFABRIC Backend:**
+```
+--efa_check BOOL           # Check per row that the EFA RDMA byte counters cover the payload (default: true)
+```
+
+With `--efa_check`, each side reads the EFA device counters (sysfs `hw_counters`, or
+`rdma statistic show link` when the container's sysfs has none) before and after every row and
+prints one line: the payload, the RDMA bytes and the share of the payload they cover, and a
+verdict. `RDMA_DIRECT` means the RDMA byte counters cover at least 99% of the payload, so no
+payload byte went through a host bounce buffer. `BOUNCE_SUSPECTED` means send/recv traffic
+covers most of the rest, as when libfabric emulates a write. `RDMA_SHORT` means neither does,
+and `UNVERIFIED_NO_COUNTERS` means no counter could be read. The counters are per device and
+count every process on the host, so other traffic adds to them.
 
 **OBJ (S3) Backend:**
 ```
@@ -1279,6 +1344,47 @@ docker run -it \
 **Testing Options:**
 - Test read operations: `--op_type READ`
 - Validate data consistency: `--check_consistency`
+
+### Neuron: P/D KV Transfer Sweep and Decode Interference
+
+On Trainium, `--initiator_seg_type VRAM --target_seg_type VRAM --backend LIBFABRIC` moves data
+from device HBM to device HBM with EFA RDMA. Options for the prefill/decode (P/D)
+disaggregation case:
+
+- `--randomize_location_mode blockaligned` places each request's blocks at distinct random
+  block-aligned offsets in the buffer, like the pages of a paged KV cache.
+- `--efa_check` (on by default for LIBFABRIC) prints a line per row that says whether the EFA
+  RDMA byte counters cover the payload (`RDMA_DIRECT`) or the payload went through host bounce
+  buffers (`BOUNCE_SUSPECTED`).
+- `--enable_pt --pthr_delay_us N` sets the progress thread's sleep between polls.
+- `--contention` measures how much transfers into the decode side's HBM stretch an HBM-bound
+  kernel running there (see [Decode-Interference Test](#decode-interference-test-neuron)).
+  `contrib/neuron/gen_hbm_load_neff.py` builds the stand-in NEFF, and `<neff>.json` with the
+  bytes each execution moves, for the HBM utilization columns. nixlbench needs the Neuron
+  runtime headers at build time for `--contention` (`-Dneuron_inc_path`, default
+  `/opt/aws/neuron/include`).
+
+```bash
+# Decode stand-in: stream 128 MiB of HBM through SBUF 8 times per execution (needs NKI, and
+# neuronx-cc on PATH; --target names the generation, else NKI asks neuron-ls)
+NEURON_RT_VISIBLE_CORES=0 NEURON_LOGICAL_NC_CONFIG=1 python3 contrib/neuron/gen_hbm_load_neff.py \
+  --out /tmp/hbm_load --mib 128 --mode read --passes 8 --no-dce --tile 4096 --dge hwdge \
+  --alt-engines --target trn2
+
+# Sweep, 4 KiB to 4 MiB pages, 64 random pages per request (run on both instances)
+export NEURON_RT_MAP_HBM=1 NEURON_LOGICAL_NC_CONFIG=1 FI_EFA_USE_DEVICE_RDMA=1
+NEURON_RT_VISIBLE_CORES=0 nixlbench --etcd_endpoints http://127.0.0.1:2379 --backend LIBFABRIC \
+  --initiator_seg_type VRAM --target_seg_type VRAM --op_type WRITE --enable_pt \
+  --start_block_size 4096 --max_block_size 4194304 --start_batch_size 64 --max_batch_size 64 \
+  --randomize_location_mode blockaligned --check_consistency
+
+# Decode interference: the target runs the NEFF on cores 0-7; ITL reported for core 0
+NEURON_RT_VISIBLE_CORES=0-7 nixlbench --etcd_endpoints http://127.0.0.1:2379 \
+  --etcd_barrier_poll_ms 10 --backend LIBFABRIC --initiator_seg_type VRAM \
+  --target_seg_type VRAM --op_type WRITE --enable_pt --contention \
+  --load_neff /tmp/hbm_load.neff --load_cores 0-7 --itl_core 0 \
+  --start_block_size 4096 --max_block_size 4194304 --pipeline_depth 4 --contention_out /tmp/itl
+```
 
 ## Troubleshooting
 
