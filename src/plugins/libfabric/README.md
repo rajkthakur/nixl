@@ -92,6 +92,8 @@ The plugin emits an `NIXL_WARN` at initialization time if it detects a Neuron ac
 
 A transfer of `striping_threshold` bytes or more is then split across those rails, and smaller ones round-robin over them. Each agent applies its own setting to its own buffers. Set it on both sides of a transfer: chunk i goes from the i-th local rail to the i-th rail the peer registered, so with the setting on one side only the transfer works but ends on the peer's single attached EFA device. Whether an EFA device that is not attached to a Neuron device can reach that device's memory, and at what rate, depends on the instance type; a registration fails if any of its rails rejects the memory.
 
+On `trn2.48xlarge` both settings lower bandwidth, so leave them off there. nixlbench, VRAM to VRAM WRITE of 4 MiB blocks in batches of 64, one Neuron device per node, mean of 3 runs: 23.9 GB/s on the attached EFA device only, 21.7 GB/s with `neuron_rails=2`, 5.0 GB/s with 4, 3.5 GB/s with 8 and 3.2 GB/s with `neuron_all_rails=1`. Every EFA device there registers and reaches every Neuron device's memory, but in libfabric tests only the attached one ran at line rate: the other EFA device under the same PCIe switch moved 10.8 to 14.3 GB/s, and EFA devices under other switches 2.8 to 11.7 GB/s. A striped transfer is split into equal chunks, one per rail, so it ends when its slowest rail does.
+
 ## Build Instructions
 
 ```bash
