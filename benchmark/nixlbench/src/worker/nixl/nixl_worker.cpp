@@ -166,6 +166,7 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     nixlAgentConfig dev_meta;
     dev_meta.useProgThread = enable_pt;
     dev_meta.syncMode = sync_mode;
+    dev_meta.pthrDelay = xferBenchConfig::pthr_delay_us;
 
     agent = new nixlAgent(name, dev_meta);
 
