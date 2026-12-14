@@ -255,6 +255,10 @@ public:
     static int
     pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_t *meeting = nullptr);
 
+    // getAllDevices() by pathDistance() from efa_device, itself first; empty if not one of them
+    [[nodiscard]] std::vector<std::string>
+    getDevicesByDistance(const std::string &efa_device) const;
+
     // True when this EFA device and the accelerator paired with it sit under a common
     // PCIe switch, so the device reaches GPU memory over PCIe.
     //

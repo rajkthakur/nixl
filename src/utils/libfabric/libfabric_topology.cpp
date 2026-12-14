@@ -27,6 +27,9 @@
 #include <set>
 #include <map>
 #include <cmath>
+#include <limits>
+#include <numeric>
+#include <tuple>
 
 #include <rdma/fabric.h>
 #include <rdma/fi_domain.h>
@@ -1401,6 +1404,56 @@ nixlLibfabricTopology::pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_
         }
     }
     return -1;
+}
+
+std::vector<std::string>
+nixlLibfabricTopology::getDevicesByDistance(const std::string &efa_device) const {
+    const auto origin_itr = std::find(all_devices.begin(), all_devices.end(), efa_device);
+    if (origin_itr == all_devices.end()) {
+        return {};
+    }
+    const size_t count = all_devices.size();
+    const auto origin_idx = static_cast<size_t>(origin_itr - all_devices.begin());
+    const auto origin_info = nic_info_map.find(efa_device);
+    const hwloc_obj_t origin =
+        origin_info == nic_info_map.end() ? nullptr : origin_info->second.hwloc_node;
+
+    // a device hwloc cannot place sorts after the others by address and is unreachable
+    using pci_key_t = std::tuple<bool, uint16_t, uint8_t, uint8_t, uint8_t>;
+    std::vector<pci_key_t> pci_key(count, {true, 0, 0, 0, 0});
+    std::vector<int> distance(count, std::numeric_limits<int>::max());
+    for (size_t i = 0; i < count; ++i) {
+        const auto info = nic_info_map.find(all_devices[i]);
+        if (info == nic_info_map.end()) {
+            continue;
+        }
+        const NicInfo &nic = info->second;
+        pci_key[i] = {false, nic.domain_id, nic.bus_id, nic.device_id, nic.function_id};
+        if (const int d = pathDistance(origin, nic.hwloc_node); d >= 0) {
+            distance[i] = d;
+        }
+    }
+    distance[origin_idx] = 0;
+
+    // Ties go in PCI address order starting after the origin, not in provider order, which need
+    // not follow the PCIe tree. Devices under one switch, and the switches of one package, have
+    // adjacent addresses, so origins on different switches take different devices of a tie.
+    std::vector<size_t> order(count);
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&pci_key](size_t a, size_t b) {
+        return pci_key[a] < pci_key[b];
+    });
+    std::rotate(order.begin(), std::find(order.begin(), order.end(), origin_idx), order.end());
+    std::stable_sort(order.begin(), order.end(), [&distance](size_t a, size_t b) {
+        return distance[a] < distance[b];
+    });
+
+    std::vector<std::string> devices;
+    devices.reserve(count);
+    for (const size_t i : order) {
+        devices.push_back(all_devices[i]);
+    }
+    return devices;
 }
 
 void

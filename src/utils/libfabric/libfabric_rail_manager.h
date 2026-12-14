@@ -449,6 +449,11 @@ private:
     enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
     DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
 
+    /** Rails a Neuron VRAM_SEG registration uses, indexed by the rail of the EFA device attached
+     * to the Neuron device: that rail, then the nearest by PCIe path distance. Set by init() from
+     * neuron_rails and neuron_all_rails; empty when they select one rail, the default. */
+    std::vector<std::vector<size_t>> neuronVramRails_;
+
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
 
@@ -468,6 +473,9 @@ private:
 
     // rail selection policy for DRAM memory type
     std::unique_ptr<nixlLibfabricRailSelectionPolicy> dram_rail_selection_policy_;
+
+    void
+    initNeuronVramRails(const nixl_b_params_t &custom_params);
 
     // get rail count limit for DRAM memory type, either computed or from user
     bool
