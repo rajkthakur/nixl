@@ -302,7 +302,7 @@ testNotificationWithoutSleep() {
     return 0;
 }
 
-// pthrDelay 1 ms, default spin window (1 ms): once the transfers are done, the thread wakes
+// pthrDelay 1 ms, default spin window (50 us): once the transfers are done, the thread wakes
 // about 1000 times a second, which costs far less than one core. A thread that kept polling,
 // for example because a request stayed counted as in flight, would use about a full core.
 int
