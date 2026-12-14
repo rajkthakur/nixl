@@ -201,13 +201,16 @@ absl_strings_dep = dependency('absl_strings', required: false)
 absl_synchronization_dep = dependency('absl_synchronization', required: false)
 absl_time_dep = dependency('absl_time', required: false)
 
-if absl_base_dep.found() and not absl_log_dep.found()
-  error('Your Abseil version is too old: found absl_base but missing support for absl_log. ' +
-        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
-        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
+# sync.h needs Abseil 20250814; the subproject's absl::lts_20250814 coexists with older copies.
+absl_min_version = '20250814'
+absl_system_too_old = (absl_base_dep.found() and absl_base_dep.version() != 'head' and
+                       absl_base_dep.version().version_compare('<' + absl_min_version))
+if absl_system_too_old
+  warning('System Abseil ' + absl_base_dep.version() + ' is older than ' + absl_min_version +
+          '; using the abseil-cpp subproject')
 endif
 
-if not (absl_log_dep.found() and
+if absl_system_too_old or not (absl_log_dep.found() and
         absl_log_initialize_dep.found() and
         absl_flat_hash_map_dep.found() and
         absl_status_dep.found() and
@@ -215,7 +218,9 @@ if not (absl_log_dep.found() and
         absl_strings_dep.found() and
         absl_synchronization_dep.found() and
         absl_time_dep.found())
-  message('System Abseil missing required components; using subproject fallback')
+  if not absl_system_too_old
+    message('System Abseil missing required components; using subproject fallback')
+  endif
   abseil_proj = subproject('abseil-cpp')
   absl_log_dep = abseil_proj.get_variable('absl_log_dep')
   absl_log_initialize_dep = absl_log_dep
