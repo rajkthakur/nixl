@@ -101,7 +101,8 @@ createRT(std::atomic<int> *terminate) {
                                 xferBenchConfig::etcd_endpoints,
                                 total,
                                 terminate,
-                                std::chrono::milliseconds(xferBenchConfig::etcd_barrier_poll_ms));
+                                std::chrono::milliseconds(xferBenchConfig::etcd_barrier_poll_ms),
+                                std::chrono::seconds(xferBenchConfig::etcd_recv_timeout_s));
         if (etcd_rt->setup() != 0) {
             std::cerr << "Failed to setup ETCD runtime" << std::endl;
             delete etcd_rt;

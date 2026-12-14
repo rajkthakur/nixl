@@ -653,6 +653,7 @@ devices can differ between the initiator and target processes.
 --asio_recv_timeout_s SEC  # Seconds an ASIO instance waits for each message from the other, once connected (default: 15)
 --etcd_endpoints URL       # ETCD server URL when using --runtime_type ETCD
 --etcd_barrier_poll_ms MS  # Interval at which the ETCD runtime polls a barrier, in ms, 1 to 3000 (default: 3000)
+--etcd_recv_timeout_s SEC  # Seconds the ETCD runtime waits for each message from another rank, or for its acknowledgment (default: 180)
 ```
 
 With `--runtime_type ETCD`, a rank leaves a barrier at its first poll after the last rank arrives,
@@ -661,6 +662,11 @@ times its own loop after a barrier and Aggregate B/W sums their rates, so the lo
 over the same window, much longer than the interval. Smaller values (e.g. 10) narrow the spread
 but increase load on the etcd server while ranks wait. The barrier timeout does not depend on the
 interval (see [Using ETCD for Coordination](#using-etcd-for-coordination)).
+
+Ranks also exchange messages through ETCD, such as the transfer descriptors before each row. A
+rank polls every 3 s for a message, and for the acknowledgment of one it sent, for up to
+`--etcd_recv_timeout_s`, rounded up to a multiple of 3 s. Raise it when one rank can spend longer
+than that between two exchanges, for example in a slow setup step.
 
 #### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```
