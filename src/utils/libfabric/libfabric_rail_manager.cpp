@@ -321,9 +321,10 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     } else if (topology->getAllDevices().size() > 1 && topology->getTotalNicCount() > 0 &&
                topology->getAvgNicUpstreamBandwidth() == 0) {
         // The devices report no PCIe link speed, so the per-NUMA-node rail limit cannot be
-        // computed. The EFA devices of trn1.32xl, trn2.48xl and p4d.24xl do this: their PCIe
-        // link status holds speed 0 and width 0 (sysfs current_link_speed reads "Unknown"), and
-        // hwloc passes the 0 on. This is a property of the host, not an error.
+        // computed. hwloc reports link speed 0 for the EFA devices of trn1.32xl, trn2.48xl and
+        // p4d.24xl. On trn2.48xl the kernel gets none from the devices either (sysfs
+        // current_link_speed reads "Unknown", current_link_width 0), so it is a property of the
+        // host, not an error.
         NIXL_INFO << "Using default (all) rail selection policy for DRAM memory type: the "
                   << topology->getProviderName() << " devices report no PCIe link speed";
         std::string max_bw_str;
