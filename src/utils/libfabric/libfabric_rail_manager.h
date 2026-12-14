@@ -465,6 +465,14 @@ private:
     enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
     DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
 
+    /** Experimental: rails per Neuron VRAM_SEG registration, from the neuron_rails and
+     * neuron_all_rails parameters. 1 (the default) keeps the attached EFA device only. */
+    size_t neuron_rails_ = 1;
+    /** For each rail, every rail ordered by PCIe path distance from it, the rail itself first.
+     * Built by init() when the runtime is Neuron and neuron_rails_ is above 1, empty otherwise. A
+     * Neuron VRAM_SEG registration takes the first neuron_rails_ of its attached rail's list. */
+    std::vector<std::vector<size_t>> neuron_rail_order_;
+
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
 
