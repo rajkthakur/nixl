@@ -233,6 +233,10 @@ NB_ARG_INT32(etcd_barrier_poll_ms,
              "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
              "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
              "The barrier timeout does not depend on it.");
+NB_ARG_UINT32(etcd_recv_timeout_s,
+              180,
+              "Seconds the ETCD runtime waits for each message from another rank, and for the "
+              "acknowledgment of each message it sends; it polls every 3 s");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -463,6 +467,7 @@ bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
 int xferBenchConfig::etcd_barrier_poll_ms = 3000;
+uint32_t xferBenchConfig::etcd_recv_timeout_s = 180;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
 std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
@@ -1073,6 +1078,11 @@ xferBenchConfig::loadParams(void) {
         std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
         return -1;
     }
+    etcd_recv_timeout_s = NB_ARG(etcd_recv_timeout_s);
+    if (etcd_recv_timeout_s == 0) {
+        std::cerr << "etcd_recv_timeout_s must be greater than 0" << std::endl;
+        return -1;
+    }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
     asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
@@ -1302,6 +1312,8 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", etcd_endpoints);
             printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
                         std::to_string(etcd_barrier_poll_ms));
+            printOption("ETCD receive timeout (--etcd_recv_timeout_s=N)",
+                        std::to_string(etcd_recv_timeout_s) + " s");
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
