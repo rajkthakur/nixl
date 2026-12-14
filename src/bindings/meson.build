@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-subdir('python')
+if pybind_dep.found()
+  subdir('python')
+endif
 
 if get_option('build_cute')
   subdir('cute')

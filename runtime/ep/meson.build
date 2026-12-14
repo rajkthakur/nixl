@@ -13,6 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if not pybind_dep.found()
+    error('Python bindings (python_bindings, pybind11) not found for requested NIXL EP runtime build')
+endif
+
 if not cuda_dep.found()
     error('CUDA not found for requested NIXL EP runtime build')
 endif
