@@ -263,16 +263,39 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
     NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
 
-    // NOTE: corresponding env var is NIXL_LIBFABRIC_NEURON_ALL_RAILS, and it overrides the
-    // custom parameter. Any non-zero value turns it on.
+    // Rails per Neuron VRAM_SEG registration: the EFA device attached to the Neuron device
+    // first, then the devices nearest to it by PCIe path distance. neuron_rails sets the count
+    // (default 1, the attached device only), and a non-zero neuron_all_rails selects every rail.
+    // NOTE: corresponding env vars are NIXL_LIBFABRIC_NEURON_RAILS and
+    // NIXL_LIBFABRIC_NEURON_ALL_RAILS, and they override the custom parameters.
     size_t neuron_all_rails = 0;
-    if (LibfabricUtils::getCustomIntParam(custom_params, "neuron_all_rails", neuron_all_rails) ==
-        NIXL_SUCCESS) {
-        neuron_all_rails_ = neuron_all_rails != 0;
+    LibfabricUtils::getCustomIntParam(custom_params, "neuron_all_rails", neuron_all_rails);
+    neuron_rails_ = 1;
+    LibfabricUtils::getCustomIntParam(custom_params, "neuron_rails", neuron_rails_);
+    if (neuron_rails_ == 0) {
+        NIXL_WARN << "Invalid neuron_rails value 0: expecting at least 1, using 1";
+        neuron_rails_ = 1;
     }
-    if (neuron_all_rails_ && runtime_ == FI_HMEM_NEURON) {
-        NIXL_INFO << "Neuron VRAM_SEG registrations select all " << rails_.size()
-                  << " rails (neuron_all_rails, experimental)";
+    if (neuron_all_rails != 0 || neuron_rails_ > rails_.size()) {
+        neuron_rails_ = rails_.size();
+    }
+    neuron_rail_order_.clear();
+    if (runtime_ == FI_HMEM_NEURON && neuron_rails_ > 1) {
+        // the nearest rails of each rail, computed once, so registration only takes a prefix
+        neuron_rail_order_.resize(rails_.size());
+        for (size_t rail_id = 0; rail_id < rails_.size(); ++rail_id) {
+            for (const std::string &device :
+                 topology->getDevicesByDistance(rails_[rail_id]->device_name)) {
+                auto it = efa_device_to_rail_map.find(device);
+                if (it != efa_device_to_rail_map.end()) {
+                    neuron_rail_order_[rail_id].push_back(it->second);
+                }
+            }
+        }
+        NIXL_INFO << "Neuron VRAM_SEG registrations select " << neuron_rails_ << " of "
+                  << rails_.size()
+                  << " rails: the attached EFA device and the nearest devices to it "
+                     "(neuron_rails, experimental)";
     }
 
     // load from config or compute bandwidth limit per NUMA node
@@ -878,15 +901,14 @@ nixlLibfabricRailManager::selectRailsForMemory(void *mem_addr,
             return {};
         }
 
-        if (neuron_all_rails_ && runtime_ == FI_HMEM_NEURON &&
-            device_rails.size() < rails_.size()) {
-            // Rails stay in index order, so a striped transfer sends chunk i from local rail i
-            // to remote rail i when the peer registers on all rails too.
+        if (device_rails.size() == 1 && device_rails.front() < neuron_rail_order_.size()) {
+            // Neuron: extend the attached EFA device's rail with the rails nearest to it
+            const std::vector<size_t> &order = neuron_rail_order_[device_rails.front()];
+            device_rails.assign(order.begin(),
+                                order.begin() + std::min(neuron_rails_, order.size()));
             NIXL_DEBUG << "VRAM memory " << mem_addr << " on Neuron device " << device_id
-                       << " (attached EFA PCI " << device_pci_bus_id << ", rail "
-                       << device_rails.front() << ") will use all " << rails_.size()
-                       << " rails (neuron_all_rails)";
-            nixlLibfabricAllRailSelectionPolicy::selectAllRails(device_rails, rails_.size());
+                       << " (attached EFA PCI " << device_pci_bus_id << ") will use rails "
+                       << LibfabricUtils::railIdsToString(device_rails) << " (neuron_rails)";
             return device_rails;
         }
 

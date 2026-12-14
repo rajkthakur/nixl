@@ -27,6 +27,8 @@
 #include <set>
 #include <map>
 #include <cmath>
+#include <limits>
+#include <tuple>
 
 #include <rdma/fabric.h>
 #include <rdma/fi_domain.h>
@@ -1401,6 +1403,43 @@ nixlLibfabricTopology::pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_
         }
     }
     return -1;
+}
+
+std::vector<std::string>
+nixlLibfabricTopology::getDevicesByDistance(const std::string &efa_device) const {
+    const auto origin_itr = std::find(all_devices.begin(), all_devices.end(), efa_device);
+    if (origin_itr == all_devices.end()) {
+        return {};
+    }
+    const size_t count = all_devices.size();
+    const size_t origin_idx = static_cast<size_t>(origin_itr - all_devices.begin());
+    const auto origin_info = nic_info_map.find(efa_device);
+    const hwloc_obj_t origin =
+        origin_info == nic_info_map.end() ? nullptr : origin_info->second.hwloc_node;
+
+    // (distance, position after the origin in all_devices order, device index)
+    std::vector<std::tuple<int, size_t, size_t>> order;
+    order.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        int distance = 0;
+        if (i != origin_idx) {
+            const auto info = nic_info_map.find(all_devices[i]);
+            distance =
+                info == nic_info_map.end() ? -1 : pathDistance(origin, info->second.hwloc_node);
+            if (distance < 0) {
+                distance = std::numeric_limits<int>::max();
+            }
+        }
+        order.emplace_back(distance, (i + count - origin_idx) % count, i);
+    }
+    std::sort(order.begin(), order.end());
+
+    std::vector<std::string> devices;
+    devices.reserve(count);
+    for (const auto &entry : order) {
+        devices.push_back(all_devices[std::get<2>(entry)]);
+    }
+    return devices;
 }
 
 void

@@ -28,6 +28,8 @@
 #include <thread>
 #include <bitset>
 #include <algorithm>
+#include <cstdio>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -573,7 +575,7 @@ testDmabufMappingTopology(const DmabufMappingInfo &mapping_info);
 static int
 testNicsSetting();
 
-// test the rails a Neuron VRAM_SEG registration selects, with and without neuron_all_rails
+// test the rails a Neuron VRAM_SEG registration selects, under neuron_rails and neuron_all_rails
 static int
 testNeuronVramRailSelection();
 
@@ -581,8 +583,9 @@ int
 main(int argc, char *argv[]) {
     // the nics cases set NIXL_LIBFABRIC_NICS themselves; the rest expect the default
     unsetenv("NIXL_LIBFABRIC_NICS");
-    // the Neuron VRAM_SEG cases set NIXL_LIBFABRIC_NEURON_ALL_RAILS themselves
+    // the Neuron VRAM_SEG cases set NIXL_LIBFABRIC_NEURON_ALL_RAILS and _NEURON_RAILS themselves
     unsetenv("NIXL_LIBFABRIC_NEURON_ALL_RAILS");
+    unsetenv("NIXL_LIBFABRIC_NEURON_RAILS");
     if (argc > 1) {
         // testing for a single instance type: either NUMA-aware DRAM_SEG rail selection
         // (default, GPU-oriented) or Neuron preflight (`neuron:<instance>` prefix). Hwloc
@@ -1306,68 +1309,170 @@ testNeuronTopology(const char *instance_type) {
     return 2;
 }
 
-// Registers a Neuron VRAM_SEG buffer on the trn2.48xl capture, passing the EFA device that
-// nrt_get_attached_efa_bdf() reports for it, and checks the rails the registration selects.
-// env_value and param_value set NIXL_LIBFABRIC_NEURON_ALL_RAILS and the neuron_all_rails
-// backend parameter when not null.
+// The EFA devices of the trn2.48xl capture: two under each of the eight PCIe switches, four
+// switches per CPU package. Device rdmapNs0 sits at PCI address 0000:<N in hex>:00.0.
+static const std::vector<std::vector<std::string>> trn2_switches = {{"rdmap86s0", "rdmap87s0"},
+                                                                    {"rdmap108s0", "rdmap109s0"},
+                                                                    {"rdmap130s0", "rdmap131s0"},
+                                                                    {"rdmap152s0", "rdmap153s0"},
+                                                                    {"rdmap179s0", "rdmap180s0"},
+                                                                    {"rdmap201s0", "rdmap202s0"},
+                                                                    {"rdmap223s0", "rdmap224s0"},
+                                                                    {"rdmap245s0", "rdmap246s0"}};
+static constexpr size_t trn2_switches_per_package = 4;
+
 static int
-testNeuronVramRails(const char *env_value, const char *param_value, bool expect_all_rails) {
-    static const char *const attached_efa_bdf = "0000:56:00.0";
-    TopologyInfo dummy = {.enable = true,
-                          .instance_type = "trn2.48xl",
-                          .topo_file = "trn2.48xl-topo.xml",
-                          .numa_node_count = 2,
-                          .nic_count = 16,
-                          .nic_line_speed = 200,
-                          .nic_upstream_link_speed = 0,
-                          .switch_count = 0,
-                          .numa_capacity = 0,
-                          .numa_rail_count = 0,
-                          .test_scenarios = {},
-                          .rail_partition = {}};
-    curr_topology = &dummy;
-    setTesting();
-    setenv("HWLOC_XMLFILE", dummy.topo_file, 1);
-    if (env_value != nullptr) {
-        setenv("NIXL_LIBFABRIC_NEURON_ALL_RAILS", env_value, 1);
-    }
-
-    struct TestEnvGuard {
-        ~TestEnvGuard() {
-            clearTesting();
-            unsetenv("HWLOC_XMLFILE");
-            unsetenv("NIXL_LIBFABRIC_NEURON_ALL_RAILS");
-            curr_topology = nullptr;
+trn2SwitchIndex(const std::string &device) {
+    for (size_t i = 0; i < trn2_switches.size(); ++i) {
+        if (std::find(trn2_switches[i].begin(), trn2_switches[i].end(), device) !=
+            trn2_switches[i].end()) {
+            return static_cast<int>(i);
         }
-    } env_guard;
-
-    nixl_b_params_t params;
-    if (param_value != nullptr) {
-        params["neuron_all_rails"] = param_value;
     }
-    nixlLibfabricRailManager rail_manager(0);
-    if (rail_manager.init(params) != NIXL_SUCCESS) {
-        NIXL_ERROR << "Failed to initialize rail manager";
+    return -1;
+}
+
+// PCIe path distance tier of device from origin on the trn2.48xl capture: 0 for origin itself,
+// 1 under the same PCIe switch, 2 in the same CPU package, 3 in the other package, -1 unknown.
+static int
+trn2DistanceTier(const std::string &origin, const std::string &device) {
+    const int origin_switch = trn2SwitchIndex(origin);
+    const int device_switch = trn2SwitchIndex(device);
+    if (origin_switch < 0 || device_switch < 0) {
+        return -1;
+    }
+    if (origin == device) {
+        return 0;
+    }
+    if (origin_switch == device_switch) {
         return 1;
     }
-    if (rail_manager.getRuntime() != FI_HMEM_NEURON) {
-        NIXL_ERROR << "Expected the NEURON runtime on trn2.48xl";
+    return origin_switch / trn2_switches_per_package == device_switch / trn2_switches_per_package ?
+        2 :
+        3;
+}
+
+static std::string
+trn2DeviceBdf(const std::string &device) {
+    const unsigned bus = std::stoul(device.substr(5, device.size() - 7));
+    char bdf[16];
+    snprintf(bdf, sizeof(bdf), "0000:%02x:00.0", bus);
+    return bdf;
+}
+
+static TopologyInfo
+trn2NeuronTopology() {
+    return {.enable = true,
+            .instance_type = "trn2.48xl",
+            .topo_file = "trn2.48xl-topo.xml",
+            .numa_node_count = 2,
+            .nic_count = 16,
+            .nic_line_speed = 200,
+            .nic_upstream_link_speed = 0,
+            .switch_count = 0,
+            .numa_capacity = 0,
+            .numa_rail_count = 0,
+            .test_scenarios = {},
+            .rail_partition = {}};
+}
+
+// Checks one selection of devices made for a buffer whose attached EFA device is origin: the
+// expected count, no repeats, origin first, tiers never decreasing, and no device left out that
+// is nearer to origin than a selected one. Returns 0 when it holds.
+static int
+checkNeuronSelection(const std::string &origin,
+                     const std::vector<std::string> &selected,
+                     size_t expected_count,
+                     const std::string &label) {
+    const std::set<std::string> unique(selected.begin(), selected.end());
+    if (selected.size() != expected_count || unique.size() != selected.size()) {
+        NIXL_ERROR << "Expected " << expected_count << " distinct devices, got ["
+                   << joinDevices(selected) << "] (" << label << ")";
+        return 1;
+    }
+    if (selected.front() != origin) {
+        NIXL_ERROR << "Expected the attached device " << origin << " first, got ["
+                   << joinDevices(selected) << "] (" << label << ")";
         return 2;
     }
-    const size_t rail_count = rail_manager.getNumRails();
-    if (rail_count != dummy.nic_count) {
-        NIXL_ERROR << "Expected " << dummy.nic_count << " rails, got " << rail_count;
-        return 3;
+    int farthest = 0;
+    for (const std::string &device : selected) {
+        const int tier = trn2DistanceTier(origin, device);
+        if (tier < farthest) {
+            NIXL_ERROR << "Not in distance order from " << origin << ": [" << joinDevices(selected)
+                       << "] (" << label << ")";
+            return 3;
+        }
+        farthest = tier;
+    }
+    for (const auto &switch_devices : trn2_switches) {
+        for (const std::string &device : switch_devices) {
+            if (unique.count(device) == 0 && trn2DistanceTier(origin, device) < farthest) {
+                NIXL_ERROR << "Device " << device << " left out, but nearer to " << origin
+                           << " than a selected one: [" << joinDevices(selected) << "] (" << label
+                           << ")";
+                return 4;
+            }
+        }
+    }
+    return 0;
+}
+
+struct NeuronRailsCase {
+    const char *attached_efa_bdf; // what nrt_get_attached_efa_bdf() reports for the buffer
+    const char *env_all; // NIXL_LIBFABRIC_NEURON_ALL_RAILS
+    const char *param_all; // neuron_all_rails
+    const char *env_rails; // NIXL_LIBFABRIC_NEURON_RAILS
+    const char *param_rails; // neuron_rails
+    size_t expected_rails;
+};
+
+static std::string
+describeNeuronRailsCase(const NeuronRailsCase &c) {
+    auto value = [](const char *v) { return std::string(v ? v : "unset"); };
+    return std::string("attached=") + c.attached_efa_bdf + ", env_all=" + value(c.env_all) +
+        ", param_all=" + value(c.param_all) + ", env_rails=" + value(c.env_rails) +
+        ", param_rails=" + value(c.param_rails);
+}
+
+// Sets the Neuron rail knobs for one case and the trn2.48xl capture as the mock topology, and
+// undoes all of it when it goes out of scope.
+struct NeuronRailsEnv {
+    TopologyInfo topology = trn2NeuronTopology();
+
+    NeuronRailsEnv(const char *env_all, const char *env_rails) {
+        curr_topology = &topology;
+        setTesting();
+        setenv("HWLOC_XMLFILE", topology.topo_file, 1);
+        if (env_all != nullptr) {
+            setenv("NIXL_LIBFABRIC_NEURON_ALL_RAILS", env_all, 1);
+        }
+        if (env_rails != nullptr) {
+            setenv("NIXL_LIBFABRIC_NEURON_RAILS", env_rails, 1);
+        }
     }
 
-    const std::vector<std::string> attached =
-        rail_manager.getTopology()->getEfaDevicesForPci(attached_efa_bdf);
-    if (attached.size() != 1) {
-        NIXL_ERROR << "Expected one EFA device at " << attached_efa_bdf << ", got ["
-                   << joinDevices(attached) << "]";
-        return 4;
+    ~NeuronRailsEnv() {
+        clearTesting();
+        unsetenv("HWLOC_XMLFILE");
+        unsetenv("NIXL_LIBFABRIC_NEURON_ALL_RAILS");
+        unsetenv("NIXL_LIBFABRIC_NEURON_RAILS");
+        curr_topology = nullptr;
     }
 
+    NeuronRailsEnv(const NeuronRailsEnv &) = delete;
+    NeuronRailsEnv &
+    operator=(const NeuronRailsEnv &) = delete;
+};
+
+// Registers a Neuron VRAM_SEG buffer with the given attached EFA device, checks the keys against
+// the selected rails, deregisters it, and returns the selected rails' devices in rail order of
+// the selection. Returns a non-zero code on failure.
+static int
+registerNeuronBuffer(nixlLibfabricRailManager &rail_manager,
+                     const std::string &attached_efa_bdf,
+                     std::vector<std::string> &selected_devices,
+                     const std::string &label) {
     char buffer[4096];
     std::vector<struct fid_mr *> mr_list;
     std::vector<uint64_t> key_list;
@@ -1380,73 +1485,216 @@ testNeuronVramRails(const char *env_value, const char *param_value, bool expect_
                                     mr_list,
                                     key_list,
                                     selected_rails) != NIXL_SUCCESS) {
-        NIXL_ERROR << "registerMemory failed for Neuron VRAM_SEG";
-        return 5;
+        NIXL_ERROR << "registerMemory failed for Neuron VRAM_SEG (" << label << ")";
+        return 1;
     }
 
     int rc = 0;
-    if (expect_all_rails) {
-        std::vector<size_t> all_rails(rail_count);
-        for (size_t i = 0; i < rail_count; ++i) {
-            all_rails[i] = i;
-        }
-        if (selected_rails != all_rails) {
-            NIXL_ERROR << "Expected rails " << LibfabricUtils::railIdsToString(all_rails)
-                       << ", got " << LibfabricUtils::railIdsToString(selected_rails);
-            rc = 6;
-        }
-    } else if (selected_rails.size() != 1 ||
-               rail_manager.getRail(selected_rails[0]).device_name != attached[0]) {
-        NIXL_ERROR << "Expected only the rail of " << attached[0] << ", got "
-                   << LibfabricUtils::railIdsToString(selected_rails);
-        rc = 7;
+    selected_devices.clear();
+    for (size_t rail_id : selected_rails) {
+        selected_devices.push_back(rail_manager.getRail(rail_id).device_name);
     }
-    for (size_t rail_id = 0; rc == 0 && rail_id < rail_count; ++rail_id) {
-        const bool selected = std::find(selected_rails.begin(), selected_rails.end(), rail_id) !=
-            selected_rails.end();
+    const std::set<size_t> unique_rails(selected_rails.begin(), selected_rails.end());
+    for (size_t rail_id = 0; rc == 0 && rail_id < rail_manager.getNumRails(); ++rail_id) {
+        const bool selected = unique_rails.count(rail_id) != 0;
         if (selected != (key_list[rail_id] != FI_KEY_NOTAVAIL)) {
-            NIXL_ERROR << "Rail " << rail_id << (selected ? " has no key" : " has a stray key");
-            rc = 8;
+            NIXL_ERROR << "Rail " << rail_id << (selected ? " has no key" : " has a stray key")
+                       << " (" << label << ")";
+            rc = 2;
         }
     }
-
     if (rail_manager.deregisterMemory(selected_rails, mr_list, VRAM_SEG, 0) != NIXL_SUCCESS) {
-        NIXL_ERROR << "deregisterMemory failed for Neuron VRAM_SEG";
-        rc = rc != 0 ? rc : 9;
-    }
-    if (rc == 0) {
-        NIXL_INFO << "   SUCCESS: Neuron VRAM_SEG registration selected "
-                  << LibfabricUtils::railIdsToString(selected_rails)
-                  << " (env=" << (env_value ? env_value : "unset")
-                  << ", param=" << (param_value ? param_value : "unset") << ")";
+        NIXL_ERROR << "deregisterMemory failed for Neuron VRAM_SEG (" << label << ")";
+        rc = rc != 0 ? rc : 3;
     }
     return rc;
+}
+
+// Registers a Neuron VRAM_SEG buffer on the trn2.48xl capture, passing the EFA device that
+// nrt_get_attached_efa_bdf() reports for it, and checks the rails the registration selects:
+// the expected count, the attached device first, then devices in order of PCIe path distance,
+// and none left out that is nearer than one selected.
+static int
+testNeuronVramRails(const NeuronRailsCase &test_case) {
+    NeuronRailsEnv env(test_case.env_all, test_case.env_rails);
+    const std::string label = describeNeuronRailsCase(test_case);
+    nixl_b_params_t params;
+    if (test_case.param_all != nullptr) {
+        params["neuron_all_rails"] = test_case.param_all;
+    }
+    if (test_case.param_rails != nullptr) {
+        params["neuron_rails"] = test_case.param_rails;
+    }
+    nixlLibfabricRailManager rail_manager(0);
+    if (rail_manager.init(params) != NIXL_SUCCESS) {
+        NIXL_ERROR << "Failed to initialize rail manager (" << label << ")";
+        return 1;
+    }
+    if (rail_manager.getRuntime() != FI_HMEM_NEURON) {
+        NIXL_ERROR << "Expected the NEURON runtime on trn2.48xl";
+        return 2;
+    }
+    const size_t rail_count = rail_manager.getNumRails();
+    if (rail_count != env.topology.nic_count) {
+        NIXL_ERROR << "Expected " << env.topology.nic_count << " rails, got " << rail_count;
+        return 3;
+    }
+
+    const std::vector<std::string> attached =
+        rail_manager.getTopology()->getEfaDevicesForPci(test_case.attached_efa_bdf);
+    if (attached.size() != 1 || trn2DeviceBdf(attached[0]) != test_case.attached_efa_bdf) {
+        NIXL_ERROR << "Expected one EFA device at " << test_case.attached_efa_bdf << ", got ["
+                   << joinDevices(attached) << "]";
+        return 4;
+    }
+
+    std::vector<std::string> selected_devices;
+    int rc =
+        registerNeuronBuffer(rail_manager, test_case.attached_efa_bdf, selected_devices, label);
+    if (rc != 0) {
+        return 10 + rc;
+    }
+    rc = checkNeuronSelection(attached[0], selected_devices, test_case.expected_rails, label);
+    if (rc != 0) {
+        return 20 + rc;
+    }
+    NIXL_INFO << "   SUCCESS: Neuron VRAM_SEG registration selected ["
+              << joinDevices(selected_devices) << "] (" << label << ")";
+    return 0;
+}
+
+// Registers one buffer per Neuron device of trn2.48xl (one per EFA device, as the attached one)
+// with neuron_rails set to each of the counts below, and checks that every selection holds and
+// that every rail serves the same number of buffers, so that when all Neuron devices transfer
+// at once no EFA device carries more than another. Counts whose ties split unevenly on this
+// topology (3, 5, 6, 7) are left out.
+static int
+testNeuronRailBalance() {
+    for (const char *rails : {"2", "4", "8", "16"}) {
+        NeuronRailsEnv env(nullptr, rails);
+        nixl_b_params_t params;
+        nixlLibfabricRailManager rail_manager(0);
+        if (rail_manager.init(params) != NIXL_SUCCESS) {
+            NIXL_ERROR << "Failed to initialize rail manager (neuron_rails=" << rails << ")";
+            return 1;
+        }
+        const size_t expected = std::stoul(rails);
+        std::map<std::string, size_t> load;
+        for (const auto &switch_devices : trn2_switches) {
+            for (const std::string &origin : switch_devices) {
+                const std::string label =
+                    "attached=" + trn2DeviceBdf(origin) + ", env_rails=" + rails;
+                std::vector<std::string> selected;
+                int rc = registerNeuronBuffer(rail_manager, trn2DeviceBdf(origin), selected, label);
+                if (rc != 0) {
+                    return 10 + rc;
+                }
+                rc = checkNeuronSelection(origin, selected, expected, label);
+                if (rc != 0) {
+                    return 20 + rc;
+                }
+                for (const std::string &device : selected) {
+                    load[device]++;
+                }
+            }
+        }
+        for (const auto &[device, count] : load) {
+            if (count != expected) {
+                NIXL_ERROR << "With neuron_rails=" << rails << ", device " << device << " serves "
+                           << count << " of 16 buffers, expected " << expected;
+                return 30;
+            }
+        }
+        if (load.size() != env.topology.nic_count) {
+            NIXL_ERROR << "With neuron_rails=" << rails << ", only " << load.size()
+                       << " devices serve a buffer";
+            return 31;
+        }
+        NIXL_INFO << "   SUCCESS: neuron_rails=" << rails << " puts " << expected
+                  << " of the 16 Neuron buffers on every EFA device";
+    }
+    return 0;
+}
+
+// getDevicesByDistance() on the trn2.48xl capture, from every device: every device once, the
+// origin first, then the devices in order of PCIe path distance.
+static int
+testDevicesByDistance() {
+    NeuronRailsEnv env(nullptr, nullptr);
+    nixlLibfabricTopology topology;
+    const std::vector<std::string> &all = topology.getAllDevices();
+    if (all.size() != env.topology.nic_count) {
+        NIXL_ERROR << "Expected " << env.topology.nic_count << " devices, got " << all.size();
+        return 1;
+    }
+    if (!topology.getDevicesByDistance("no-such-device").empty()) {
+        NIXL_ERROR << "Expected no devices for an unknown origin";
+        return 2;
+    }
+    for (const std::string &origin : all) {
+        const std::vector<std::string> order = topology.getDevicesByDistance(origin);
+        const int rc = checkNeuronSelection(origin, order, all.size(), "getDevicesByDistance");
+        if (rc != 0) {
+            return 10 + rc;
+        }
+        NIXL_DEBUG << "   Devices by distance from " << origin << ": [" << joinDevices(order)
+                   << "]";
+    }
+    NIXL_INFO << "   SUCCESS: devices ordered by PCIe path distance from each of " << all.size()
+              << " devices";
+    return 0;
 }
 
 int
 testNeuronVramRailSelection() {
     NIXL_INFO << "=== Testing Neuron VRAM_SEG rail selection ===";
 
-    struct Case {
-        const char *env_value;
-        const char *param_value;
-        bool expect_all_rails;
-    };
+    int res = testDevicesByDistance();
+    if (res != 0) {
+        NIXL_ERROR << "Test failed with return code: " << res;
+        return res;
+    }
 
-    static const Case cases[] = {
-        {nullptr, nullptr, false}, // default: the attached EFA device only
-        {"1", nullptr, true},
-        {nullptr, "1", true},
-        {"0", "1", false}, // the environment variable wins over the parameter
-        {nullptr, "0", false},
+    // 0000:56:00.0 is rdmap86s0 in CPU package 0; 0000:c9:00.0 is rdmap201s0 in package 1
+    static const NeuronRailsCase cases[] = {
+        // default: the attached EFA device only
+        {"0000:56:00.0", nullptr, nullptr, nullptr, nullptr, 1},
+        {"0000:c9:00.0", nullptr, nullptr, nullptr, nullptr, 1},
+        {"0000:56:00.0", "1", nullptr, nullptr, nullptr, 16},
+        {"0000:56:00.0", nullptr, "1", nullptr, nullptr, 16},
+        // the environment variable wins over the parameter
+        {"0000:56:00.0", "0", "1", nullptr, nullptr, 1},
+        {"0000:56:00.0", nullptr, "0", nullptr, nullptr, 1},
+        // the attached device and its sibling under the same PCIe switch
+        {"0000:56:00.0", nullptr, nullptr, "2", nullptr, 2},
+        {"0000:c9:00.0", nullptr, nullptr, "2", nullptr, 2},
+        {"0000:56:00.0", nullptr, nullptr, nullptr, "4", 4},
+        // the devices of the attached device's CPU package
+        {"0000:56:00.0", nullptr, nullptr, nullptr, "8", 8},
+        {"0000:c9:00.0", nullptr, nullptr, nullptr, "8", 8},
+        {"0000:c9:00.0", nullptr, nullptr, nullptr, "9", 9},
+        // the environment variable wins over the parameter
+        {"0000:56:00.0", nullptr, nullptr, "3", "8", 3},
+        // clamped to the rail count
+        {"0000:56:00.0", nullptr, nullptr, nullptr, "64", 16},
+        // invalid or malformed, the default applies
+        {"0000:56:00.0", nullptr, nullptr, nullptr, "0", 1},
+        {"0000:56:00.0", nullptr, nullptr, "two", nullptr, 1},
+        // neuron_all_rails wins over neuron_rails
+        {"0000:c9:00.0", nullptr, "1", nullptr, "2", 16},
     };
-    for (const Case &test_case : cases) {
-        const int res = testNeuronVramRails(
-            test_case.env_value, test_case.param_value, test_case.expect_all_rails);
+    for (const NeuronRailsCase &test_case : cases) {
+        res = testNeuronVramRails(test_case);
         if (res != 0) {
             NIXL_ERROR << "Test failed with return code: " << res;
             return res;
         }
+    }
+
+    res = testNeuronRailBalance();
+    if (res != 0) {
+        NIXL_ERROR << "Test failed with return code: " << res;
+        return res;
     }
     NIXL_INFO << "=== Test completed successfully! ===";
     return 0;
