@@ -745,6 +745,15 @@ NEURON_RT_MAP_HBM=1 NEURON_LOGICAL_NC_CONFIG=1 FI_EFA_USE_DEVICE_RDMA=1 nixlbenc
 
 ```
 
+Network backends take `--randomize_location_mode blockaligned` too, with the nixl worker. Each
+side then places the blocks of a request at distinct random block-aligned offsets anywhere in its
+buffer, as a paged KV cache scatters its pages over its pool, instead of at consecutive offsets.
+The two sides draw different offsets, and `--check_consistency` checks the blocks where they
+land. A request with more blocks than the buffer holds reuses blocks. A nonzero
+`--randomize_location_mode_seed` repeats the offsets of an earlier run. With 0 each process draws
+its own seed: the initiator prints its seed in the configuration table and the target at start-up.
+`bytealigned` stays storage only.
+
 #### Backend-Specific Options
 
 **GDS Backend:**

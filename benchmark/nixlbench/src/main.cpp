@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <memory>
 #include <csignal>
+#include <random>
 
 static std::pair<size_t, size_t> getStrideScheme(xferBenchWorker &worker, int num_threads) {
     int initiator_device, target_device;
@@ -76,6 +77,28 @@ static std::pair<size_t, size_t> getStrideScheme(xferBenchWorker &worker, int nu
     return std::make_pair(count, stride);
 }
 
+static bool
+randomBlockPlacement() {
+    return !xferBenchConfig::isStorageBackend() &&
+        xferBenchConfig::randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED;
+}
+
+// Seeded per side and row, so the two sides draw different blocks and a rerun with the same
+// --randomize_location_mode_seed draws the same ones.
+static std::mt19937_64
+blockPlacementRng(bool is_initiator, size_t block_size, size_t batch_size) {
+    std::vector<uint32_t> words;
+    for (const uint64_t v : {xferBenchConfig::randomize_location_mode_seed,
+                             uint64_t{is_initiator},
+                             uint64_t{block_size},
+                             uint64_t{batch_size}}) {
+        words.push_back(static_cast<uint32_t>(v));
+        words.push_back(static_cast<uint32_t>(v >> 32));
+    }
+    std::seed_seq seq(words.begin(), words.end());
+    return std::mt19937_64(seq);
+}
+
 static std::vector<std::vector<xferBenchIOV>> createTransferDescLists(xferBenchWorker &worker,
                                                                       std::vector<std::vector<xferBenchIOV>> &iov_lists,
                                                                       size_t block_size,
@@ -83,16 +106,24 @@ static std::vector<std::vector<xferBenchIOV>> createTransferDescLists(xferBenchW
                                                                       int num_threads) {
     auto [count, stride] = getStrideScheme(worker, num_threads);
     std::vector<std::vector<xferBenchIOV>> xfer_lists;
+    const bool random_blocks = randomBlockPlacement();
+    std::mt19937_64 rng = blockPlacementRng(worker.isInitiator(), block_size, batch_size);
 
     for (const auto &iov_list: iov_lists) {
         std::vector<xferBenchIOV> xfer_list;
 
         for (const auto &iov : iov_list) {
+            std::vector<size_t> blocks;
+            if (random_blocks) {
+                blocks = xferBenchUtils::randomBlockIndices(
+                    iov.len / block_size, count * batch_size, rng);
+            }
             for (size_t i = 0; i < count; i++) {
-                size_t dev_offset = ((i * stride) % iov.len);
+                size_t dev_offset = random_blocks ? 0 : ((i * stride) % iov.len);
 
                 for (size_t j = 0; j < batch_size; j++) {
-                    size_t block_offset = ((j * block_size) % iov.len);
+                    size_t block_offset = random_blocks ? blocks[i * batch_size + j] * block_size :
+                                                          ((j * block_size) % iov.len);
                     if (block_offset + block_size > iov.len) {
                         // Prevent memory overflow when iov.len is not divisible by block_size
                         block_offset = 0;
@@ -234,6 +265,11 @@ runBenchmark() {
     std::unique_ptr<xferBenchWorker> worker_ptr = createWorker();
     if (!worker_ptr) {
         return EXIT_FAILURE;
+    }
+
+    if (randomBlockPlacement() && worker_ptr->isTarget()) {
+        std::cout << "Target randomize location mode seed (--randomize_location_mode_seed): "
+                  << xferBenchConfig::randomize_location_mode_seed << std::endl;
     }
 
     std::signal(SIGINT, worker_ptr->signalHandler);

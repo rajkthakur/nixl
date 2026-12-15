@@ -28,6 +28,7 @@
 #include <iomanip>
 #include <omp.h>
 #include <set>
+#include <unordered_map>
 
 /* CUDA/HIP are pulled in via utils.h *after* toml++. Including hip/hip_runtime.h
  * here first would load ROCm host_defines.h, which defines an empty __noinline__
@@ -1242,12 +1243,13 @@ xferBenchConfig::loadParams(void) {
                 return -1;
             }
         }
-    } else {
-        if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
-            std::cerr << "Randomization of read/write location is only supported for storage "
-                         "backends. Ignoring randomize_location_mode."
-                      << std::endl;
-        }
+    } else if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE &&
+               (worker_type != XFERBENCH_WORKER_NIXL ||
+                randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED)) {
+        std::cerr << "Network backends support only randomize_location_mode "
+                  << XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED
+                  << ", with the nixl worker. Ignoring randomize_location_mode." << std::endl;
+        randomize_location_mode = XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE;
     }
 
     // Validate runtime configuration
@@ -1512,6 +1514,11 @@ xferBenchConfig::printConfig() {
                 printOption("Randomize location mode seed (--randomize_location_mode_seed=N)",
                             std::to_string(randomize_location_mode_seed));
             }
+        } else if (randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE) {
+            printOption("Randomize location mode (--randomize_location_mode=[none, blockaligned])",
+                        randomize_location_mode);
+            printOption("Randomize location mode seed (--randomize_location_mode_seed=N)",
+                        std::to_string(randomize_location_mode_seed));
         }
 
         // Print DOCA GPUNetIO options if backend is DOCA GPUNetIO
@@ -2043,6 +2050,32 @@ xferBenchUtils::validateTransfer(bool is_initiator,
     }
 
     return true;
+}
+
+std::vector<size_t>
+xferBenchUtils::randomBlockIndices(size_t n_blocks, size_t count, std::mt19937_64 &rng) {
+    n_blocks = std::max<size_t>(n_blocks, 1);
+    std::vector<size_t> indices;
+    indices.reserve(count);
+    // Partial Fisher-Yates over the virtual array 0..n_blocks-1: displaced holds the entries
+    // that the swaps moved away from their own index.
+    std::unordered_map<size_t, size_t> displaced;
+    const auto at = [&displaced](size_t k) {
+        const auto it = displaced.find(k);
+        return it == displaced.end() ? k : it->second;
+    };
+    while (indices.size() < count) {
+        const size_t draw = std::min(n_blocks, count - indices.size());
+        displaced.clear();
+        displaced.reserve(draw);
+        for (size_t i = 0; i < draw; ++i) {
+            const size_t j = std::uniform_int_distribution<size_t>(i, n_blocks - 1)(rng);
+            const size_t picked = at(j);
+            displaced[j] = at(i);
+            indices.push_back(picked);
+        }
+    }
+    return indices;
 }
 
 void
