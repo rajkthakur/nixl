@@ -207,6 +207,15 @@ if absl_base_dep.found() and not absl_log_dep.found()
         'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
 endif
 
+absl_min_version = '20250814'
+if (absl_base_dep.found() and absl_base_dep.version() != 'head' and
+    absl_base_dep.version().version_compare('<' + absl_min_version))
+  error('Your Abseil version is too old: found ' + absl_base_dep.version() + ', need ' +
+        absl_min_version + ' or newer. ' +
+        'Cannot fallback to subproject because that would result in a mix of Abseil versions at runtime. ' +
+        'Please install a recent Abseil from source on your system and remove old libabsl & libabsl-dev packages.')
+endif
+
 if not (absl_log_dep.found() and
         absl_log_initialize_dep.found() and
         absl_flat_hash_map_dep.found() and
