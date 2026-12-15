@@ -18,6 +18,9 @@ if gtest_dep.found()
   if raw_cli_available
     test_sources += ['raw_cli_test.cpp', 'posix_integration_test.cpp']
   endif
+  if etcd_available
+    test_sources += ['etcd_runtime_test.cpp']
+  endif
   nixlbench_tests = executable(
     'nixlbench_tests',
     test_sources,
