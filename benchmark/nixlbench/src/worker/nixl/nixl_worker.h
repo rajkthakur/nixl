@@ -84,7 +84,17 @@ class xferBenchNixlWorker: public xferBenchWorker {
                          std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
                          std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) override;
 
+        // --contention, run instead of the sweep. make_lists(block_size, blocks) builds this
+        // side's transfer lists. Returns 0, or -1 on failure.
+        using list_maker_t = std::function<std::vector<std::vector<xferBenchIOV>>(size_t, size_t)>;
+        int
+        runContention(const list_maker_t &make_lists);
+
     private:
+        // --contention: the side whose memory receives the data, target for WRITE and
+        // initiator for READ.
+        bool
+        isDecodeSide();
         nixl_status_t
         transferObjects(nixl_xfer_op_t operation,
                         const std::vector<xferBenchIOV> &local,
@@ -119,5 +129,8 @@ class xferBenchNixlWorker: public xferBenchWorker {
 
         std::mt19937_64 default_rng_;
 };
+
+void
+iovListToNixlXferDlist(const std::vector<xferBenchIOV> &iov_list, nixl_xfer_dlist_t &dlist);
 
 #endif // NIXL_BENCHMARK_NIXLBENCH_SRC_WORKER_NIXL_NIXL_WORKER_H

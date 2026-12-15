@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <system_error>
 #include <tuple>
 #include <vector>
@@ -138,6 +139,8 @@ struct NrtAllocation {
     NrtAllocation(NrtAllocation &&) = default;
 };
 
+int sg_core_count = 1;
+
 // Sorted by base address for O(log n) range lookup via upper_bound.
 std::map<uintptr_t, NrtAllocation> allocation_tracker;
 std::mutex allocation_tracker_mutex;
@@ -177,6 +180,16 @@ findTensorForVA(const void *va) {
 
 } // namespace
 
+void
+neuronSetSgCoreCount(int count) {
+    sg_core_count = count;
+}
+
+void *
+neuronLibnrt() {
+    return dlopen_libnrt();
+}
+
 int
 neuronCoreCount() {
     static const int core_count = []() {
@@ -188,14 +201,16 @@ neuronCoreCount() {
             const char *num_cores = getenv("NEURON_RT_NUM_CORES");
             const char *visible_cores = getenv("NEURON_RT_VISIBLE_CORES");
             if (!num_cores && !visible_cores) {
-                if (setenv("NEURON_RT_NUM_CORES", "1", 0) != 0) {
+                const std::string count = std::to_string(sg_core_count);
+                if (setenv("NEURON_RT_NUM_CORES", count.c_str(), 0) != 0) {
                     std::cerr << "nixlbench: failed to set NEURON_RT_NUM_CORES" << std::endl;
                     return -1;
                 }
-                std::cerr << "nixlbench: SG mode — set NEURON_RT_NUM_CORES=1" << std::endl;
-            } else if ((visible_cores &&
-                        (std::strchr(visible_cores, ',') || std::strchr(visible_cores, '-'))) ||
-                       (!visible_cores && num_cores && parseCoreCount(num_cores) > 1)) {
+                std::cerr << "nixlbench: SG mode — set NEURON_RT_NUM_CORES=" << count << std::endl;
+            } else if (sg_core_count == 1 &&
+                       ((visible_cores &&
+                         (std::strchr(visible_cores, ',') || std::strchr(visible_cores, '-'))) ||
+                        (!visible_cores && num_cores && parseCoreCount(num_cores) > 1))) {
                 // NEURON_RT_VISIBLE_CORES takes precedence over NEURON_RT_NUM_CORES.
                 std::cerr << "nixlbench: SG mode uses only the first core (vnc=0), but "
                           << (visible_cores ? "NEURON_RT_VISIBLE_CORES=" : "NEURON_RT_NUM_CORES=")

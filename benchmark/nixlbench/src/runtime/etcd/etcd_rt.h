@@ -84,6 +84,9 @@ private:
     }
 
 public:
+    // Total wait before barrier() gives up, whatever its poll interval.
+    static constexpr std::chrono::seconds barrierTimeout{180};
+
     xferBenchEtcdRT(const std::string &benchmark_group,
                     const std::string &etcd_endpoints,
                     const int size,

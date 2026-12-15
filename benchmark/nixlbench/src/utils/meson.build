@@ -14,10 +14,14 @@
 # limitations under the License.
 
 utils_sources = [
+  'contention_stats.cpp',
+  'contention_stats.h',
   'efa_counters.cpp',
   'efa_counters.h',
   'neuron.cpp',
   'neuron.h',
+  'neuron_load.cpp',
+  'neuron_load.h',
   'utils.cpp',
   'utils.h',
   'scope_guard.h',
@@ -44,10 +48,22 @@ if nixlbench_rocm_enabled
   utils_deps += [rocm_dep]
 endif
 
+# neuron_load.cpp takes libnrt's types from the Neuron runtime headers when they are present;
+# libnrt itself is loaded at run time, as in neuron.cpp.
+utils_args = []
+neuron_inc = get_option('neuron_inc_path')
+if neuron_inc != '' and fs.exists(neuron_inc / 'nrt' / 'nrt.h')
+  utils_args += ['-isystem', neuron_inc]
+  message('Neuron runtime headers: ' + neuron_inc)
+else
+  message('Neuron runtime headers not found; --contention is disabled')
+endif
+
 utils_lib = static_library('utils',
   utils_sources,
   dependencies: utils_deps,
-  include_directories: inc_dir
+  include_directories: inc_dir,
+  cpp_args: utils_args
 )
 utils_dep = declare_dependency(
   link_with: utils_lib,

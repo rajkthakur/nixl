@@ -668,6 +668,69 @@ rank polls every 3 s for a message, and for the acknowledgment of one it sent, f
 `--etcd_recv_timeout_s`, rounded up to a multiple of 3 s. Raise it when one rank can spend longer
 than that between two exchanges, for example in a slow setup step.
 
+#### Decode-Interference Test (Neuron)
+```
+--contention               # Run the decode-interference test instead of the sweep (nixl worker, network backend)
+--load_neff PATH           # NEFF the decode side runs in a loop as the decode-step stand-in
+--load_cores LIST          # NeuronCores for the load, e.g. 0-7 (default: the cores the process sees)
+--itl_core N               # Core whose per-execution time is reported (default: 0)
+--load_hbm_bytes N         # HBM bytes per execution (default: hbm_bytes in <load_neff>.json)
+--hbm_peak_gbps N          # HBM peak per chip in GB/s, for utilization (default: 2900, Trn2)
+--cores_per_chip N         # NeuronCores per chip, for utilization (default: 8, Trn2 with NEURON_LOGICAL_NC_CONFIG=1)
+--util_target_pct N        # HBM utilization the idle arm should reach, in % (default: 80)
+--contention_pairs N       # A/B block pairs per block size, run in ABBA order, 1 to 20 (default: 6)
+--contention_block_ms MS   # Measured time per block; with the settle time, below the barrier timeout (default: 10000)
+--contention_settle_ms MS  # Unmeasured lead-in per block (default: 1000)
+--contention_batch_bytes N # Bytes per background request; --pipeline_depth requests stay in flight (default: 16777216)
+--contention_notif BOOL    # Send a notification with every background request (default: true)
+--contention_out DIR       # Directory for itl_blocks.csv and itl_summary.csv
+```
+
+With `--contention`, the side whose memory receives the data (the target for WRITE, the
+initiator for READ: the decode side of a P/D pair) loads `--load_neff` on `--load_cores` and runs
+it in a loop, one thread per core, timing every execution. For each block size from
+`--start_block_size` to `--max_block_size`, the initiator alternates idle blocks (A) and blocks
+that keep `--pipeline_depth` requests of `--contention_batch_bytes` in flight (B), and both sides
+meet at a barrier at every block edge. The decode side prints, per block size, the median over
+pairs of the B-vs-A change in p50 and p99 execution time on `--itl_core` with an exact sign-flip
+p-value for each, the chip HBM utilization in each arm, and the background GB/s and EFA path
+verdict, which come from the EFA counters whether or not `--efa_check` is set. The target drains
+notifications on a thread of its own, so the agent runs with `NIXL_THREAD_SYNC_RW`.
+
+In SG mode nixlbench scopes each process to one NeuronCore (`NEURON_RT_NUM_CORES=1`) when neither
+`NEURON_RT_NUM_CORES` nor `NEURON_RT_VISIBLE_CORES` is set. With `--contention` the decode side
+claims cores 0 to the highest `--load_cores` entry instead; the transfer buffer stays on the first
+core. Without `--load_cores` the load runs on the cores the process sees, so on core 0 only unless
+one of those variables is set. `--cores_per_chip` counts logical cores: 8 on Trn2 with
+`NEURON_LOGICAL_NC_CONFIG=1`, 4 with the default of 2. Loading a NEFF on several cores can take
+minutes, and the other side waits for it as for one message, so raise `--etcd_recv_timeout_s` (or
+`--asio_recv_timeout_s`) above the load time. The side without the load waits out each block in a
+barrier, so `--contention_settle_ms` plus `--contention_block_ms` must stay below the barrier
+timeout: 180 s with ETCD, and `--asio_recv_timeout_s` with ASIO. Use `--etcd_barrier_poll_ms 10`
+with ETCD, so both sides leave each block-edge barrier together.
+nixlbench needs the Neuron runtime headers at build time for `--contention`
+(`-Dneuron_inc_path`, default `/opt/aws/neuron/include`).
+
+`contrib/neuron/gen_hbm_load_neff.py` builds the stand-in NEFF: a DMA-only kernel that streams an
+HBM tensor through SBUF, so its run time is set by HBM bandwidth. It also writes
+`<neff>.json` with the bytes one execution moves, for the utilization columns. For example, on
+trn2 (needs NKI, and `neuronx-cc` on `PATH`):
+
+```bash
+# Stream 128 MiB of HBM through SBUF 8 times per execution
+NEURON_RT_VISIBLE_CORES=0 NEURON_LOGICAL_NC_CONFIG=1 python3 contrib/neuron/gen_hbm_load_neff.py \
+  --out /tmp/hbm_load --mib 128 --mode read --passes 8 --no-dce --tile 4096 --dge hwdge \
+  --alt-engines --target trn2
+
+# Decode side (target of the WRITEs): the NEFF on cores 0-7, step time reported for core 0.
+# Run the same command on the initiator's instance.
+NEURON_RT_MAP_HBM=1 NEURON_LOGICAL_NC_CONFIG=1 FI_EFA_USE_DEVICE_RDMA=1 nixlbench \
+  --etcd_endpoints http://127.0.0.1:2379 --etcd_barrier_poll_ms 10 --etcd_recv_timeout_s 1800 \
+  --backend LIBFABRIC --initiator_seg_type VRAM --target_seg_type VRAM --op_type WRITE \
+  --enable_pt --contention --load_neff /tmp/hbm_load.neff --load_cores 0-7 --itl_core 0 \
+  --start_block_size 4096 --max_block_size 4194304 --pipeline_depth 4 --contention_out /tmp/itl
+```
+
 #### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
 ```
 --filepath DIR             # Existing directory where the benchmark files are created (default: current directory)

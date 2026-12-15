@@ -26,6 +26,15 @@
 int
 neuronCoreCount();
 
+// In SG mode, the NeuronCores neuronCoreCount() scopes the process to when neither
+// NEURON_RT_NUM_CORES nor NEURON_RT_VISIBLE_CORES is set (default 1). Call it first.
+void
+neuronSetSgCoreCount(int count);
+
+// The dlopen handle of libnrt, or nullptr when the Neuron runtime is not installed.
+void *
+neuronLibnrt();
+
 int
 neuronMalloc(void **addr, size_t buffer_size, int devid = 0);
 int

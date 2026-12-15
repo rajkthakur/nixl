@@ -260,16 +260,31 @@ runBenchmark() {
         if (!xferBenchConfig::plugin_parameters) {
             xferBenchConfig::printConfig();
         }
-        xferBenchUtils::printStatsHeader();
+        if (!xferBenchConfig::contention) {
+            xferBenchUtils::printStatsHeader();
+        }
     }
 
-    for (size_t block_size = xferBenchConfig::start_block_size;
-         !worker_ptr->signaled() &&
-         block_size <= xferBenchConfig::max_block_size;
-         block_size *= 2) {
-        ret = processBatchSizes(*worker_ptr, iov_lists, block_size, num_workers);
+    if (xferBenchConfig::contention) {
+        auto *nixl_worker = dynamic_cast<xferBenchNixlWorker *>(worker_ptr.get());
+        if (!nixl_worker) {
+            std::cerr << "--contention needs the nixl worker" << std::endl;
+            return EXIT_FAILURE;
+        }
+        ret = nixl_worker->runContention([&](size_t block_size, size_t blocks) {
+            return createTransferDescLists(*worker_ptr, iov_lists, block_size, blocks, num_workers);
+        });
         if (0 != ret) {
             return EXIT_FAILURE;
+        }
+    } else {
+        for (size_t block_size = xferBenchConfig::start_block_size;
+             !worker_ptr->signaled() && block_size <= xferBenchConfig::max_block_size;
+             block_size *= 2) {
+            ret = processBatchSizes(*worker_ptr, iov_lists, block_size, num_workers);
+            if (0 != ret) {
+                return EXIT_FAILURE;
+            }
         }
     }
 

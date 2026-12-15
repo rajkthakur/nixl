@@ -33,6 +33,7 @@
 #include <numeric>
 #include <sstream>
 #include "utils/neuron.h"
+#include "utils/neuron_load.h"
 #include "utils/memos_key.h"
 #include "utils/scope_guard.h"
 #include "utils/utils.h"
@@ -141,6 +142,14 @@ initCudaContext() {
 xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices)
     : xferBenchWorker(),
       default_rng_(getRandomSeed()) {
+    // The NEFF of --contention runs next to the transfer buffer, on cores 0..max(--load_cores),
+    // so SG mode must scope the decode side to all of them. Before the first neuronCoreCount().
+    if (xferBenchConfig::contention && isDecodeSide()) {
+        const auto cores = parseCoreList(xferBenchConfig::load_cores);
+        if (!cores.empty()) {
+            neuronSetSgCoreCount(*std::max_element(cores.begin(), cores.end()) + 1);
+        }
+    }
     seg_type = GET_SEG_TYPE(isInitiator());
 
 #if HAVE_CUDA
@@ -154,7 +163,9 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     std::string backend_name;
     nixl_b_params_t backend_params;
     bool enable_pt = xferBenchConfig::enable_pt;
-    nixl_thread_sync_t sync_mode = xferBenchConfig::num_threads > 1 ?
+    // --contention drains notifications and posts transfers on threads of its own.
+    nixl_thread_sync_t sync_mode =
+        (xferBenchConfig::num_threads > 1 || xferBenchConfig::contention) ?
         nixl_thread_sync_t::NIXL_THREAD_SYNC_RW :
         nixl_thread_sync_t::NIXL_THREAD_SYNC_DEFAULT;
     char hostname[256];
@@ -546,7 +557,7 @@ nixlXferDlistToIOVList(const nixl_xfer_dlist_t &dlist) {
 }
 
 // Convert vector of xferBenchIOV to nixl_xfer_dlist_t
-static void
+void
 iovListToNixlXferDlist(const std::vector<xferBenchIOV> &iov_list, nixl_xfer_dlist_t &dlist) {
     nixlBasicDesc desc;
     for (const auto &iov : iov_list) {

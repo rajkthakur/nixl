@@ -32,9 +32,6 @@ namespace {
 // Lease TTL in seconds: rank key auto-expires this long after the last keepalive.
 constexpr int lease_ttl_s = 30;
 
-// Total wait before barrier() gives up, whatever its poll interval.
-constexpr auto barrier_timeout = std::chrono::seconds(180);
-
 // Interval at which a rank polls for a message or for the acknowledgment of one it sent.
 constexpr auto msg_poll = std::chrono::seconds(3);
 } // namespace
@@ -496,7 +493,7 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
             throw std::runtime_error("put");
         }
 
-        const auto deadline = std::chrono::steady_clock::now() + barrier_timeout;
+        const auto deadline = std::chrono::steady_clock::now() + barrierTimeout;
         while (!error()) {
             auto resp = client->ls(barrier_key);
             if (resp.error_code()) {
