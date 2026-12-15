@@ -14,5 +14,7 @@
 # limitations under the License.
 
 subdir('cpp')
-subdir('python')
+if pybind_dep.found()
+  subdir('python')
+endif
 subdir('device')

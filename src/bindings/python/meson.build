@@ -13,11 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-pybind_dep = dependency('pybind11')
-
 nixl_dep = declare_dependency(link_with: nixl_lib, include_directories: nixl_inc_dirs)
-
-py = import('python').find_installation('python3', pure: false)
 
 py.extension_module('_bindings',
            'nixl_bindings.cpp',
