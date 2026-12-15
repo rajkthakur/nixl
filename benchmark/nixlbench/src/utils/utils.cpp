@@ -160,6 +160,10 @@ NB_ARG_STRING(scheme, XFERBENCH_SCHEME_PAIRWISE, "Scheme: pairwise, manytoone, o
 NB_ARG_STRING(mode, XFERBENCH_MODE_SG, "MODE: SG (Single GPU per proc), MG (Multi GPU per proc)");
 NB_ARG_STRING(op_type, XFERBENCH_OP_WRITE, "Op type: READ, WRITE, QUERY");
 NB_ARG_BOOL(check_consistency, false, "Enable Consistency Check");
+NB_ARG_BOOL(efa_check,
+            false,
+            "LIBFABRIC: read the EFA device counters around every row and report whether the "
+            "RDMA byte counters cover the payload (no host bounce buffer)");
 NB_ARG_UINT64(total_buffer_size,
               8LL * 1024 * (1 << 20),
               "Total buffer size across device for each process");
@@ -436,6 +440,7 @@ std::string xferBenchConfig::scheme = "";
 std::string xferBenchConfig::mode = "";
 std::string xferBenchConfig::op_type = "";
 bool xferBenchConfig::check_consistency = false;
+bool xferBenchConfig::efa_check = false;
 size_t xferBenchConfig::total_buffer_size = 0;
 bool xferBenchConfig::recreate_xfer = false;
 int xferBenchConfig::num_initiator_dev = 0;
@@ -989,6 +994,12 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
     check_consistency = NB_ARG(check_consistency);
+    efa_check = NB_ARG(efa_check);
+    if (efa_check && backend != XFERBENCH_BACKEND_LIBFABRIC) {
+        std::cout << "WARNING: --efa_check applies only to the LIBFABRIC backend. Ignoring it."
+                  << std::endl;
+        efa_check = false;
+    }
     if (backend == XFERBENCH_BACKEND_DAOS && daos_mount_path.empty() &&
         (op_type == XFERBENCH_OP_READ || check_consistency)) {
         std::cerr << "DAOS READ and consistency checks require --daos_mount_path" << std::endl;
@@ -1440,6 +1451,9 @@ xferBenchConfig::printConfig() {
     printOption("Mode (--mode=[SG,MG])", mode);
     printOption("Op type (--op_type=[READ,WRITE,QUERY])", op_type);
     printOption("Check consistency (--check_consistency=[0,1])", std::to_string(check_consistency));
+    if (backend == XFERBENCH_BACKEND_LIBFABRIC) {
+        printOption("EFA path check (--efa_check=[0,1])", std::to_string(efa_check));
+    }
     printOption("Total buffer size (--total_buffer_size=N)", std::to_string(total_buffer_size));
     printOption("Num initiator dev (--num_initiator_dev=N)", std::to_string(num_initiator_dev));
     printOption("Num target dev (--num_target_dev=N)", std::to_string(num_target_dev));

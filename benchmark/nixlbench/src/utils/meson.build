@@ -14,6 +14,8 @@
 # limitations under the License.
 
 utils_sources = [
+  'efa_counters.cpp',
+  'efa_counters.h',
   'neuron.cpp',
   'neuron.h',
   'utils.cpp',

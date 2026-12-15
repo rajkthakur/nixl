@@ -711,6 +711,23 @@ Both plugins use a `thread_count` init parameter; nixlbench forwards your CLI
 --gpunetio_write_stripe_min_bytes N # Minimum bytes per WRITE QP in bytes mode (default: 4194304)
 ```
 
+**LIBFABRIC Backend:**
+```
+--efa_check BOOL           # Check per row that the EFA RDMA byte counters cover the payload (default: false)
+```
+
+With `--efa_check`, each side reads the EFA device counters (sysfs `hw_counters`, or
+`rdma statistic show link` when the container's sysfs has none) before and after every row and
+prints one line under it: the payload, the RDMA bytes and the share of the payload they cover,
+and a verdict. `RDMA_DIRECT` means the RDMA byte counters cover at least 99% of the payload, so
+no payload byte went through a host bounce buffer. For a WRITE they include RDMA reads, since
+libfabric can emulate a write with the target reading the source buffer. `BOUNCE_SUSPECTED` means
+send/recv traffic in the payload's direction (sends where the payload leaves, the initiator of a
+WRITE or the target of a READ, and receives on the other side) covers most of the rest, as when
+libfabric emulates the transfer. `RDMA_SHORT` means neither does, and `UNVERIFIED_NO_COUNTERS`
+means no counter could be read. The counters are per device and count every process on the host, so
+other traffic on the same EFA devices adds to them.
+
 **OBJ (S3) Backend:**
 ```
 --obj_access_key KEY       # Access key for S3 backend

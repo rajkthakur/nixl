@@ -24,6 +24,7 @@
 #include "utils/raw_cli.h"
 #endif
 #include "utils/scope_guard.h"
+#include "utils/efa_counters.h"
 #include "worker/nixl/nixl_worker.h"
 #if HAVE_NVSHMEM && HAVE_CUDA
 #include "worker/nvshmem/nvshmem_worker.h"
@@ -110,6 +111,32 @@ static std::vector<std::vector<xferBenchIOV>> createTransferDescLists(xferBenchW
     return xfer_lists;
 }
 
+// Warmup plus timed iterations, each moving list.size() / descriptor_depth blocks per list
+// (execTransferLoop).
+static uint64_t
+rowPayload(const std::vector<std::vector<xferBenchIOV>> &lists, size_t block_size) {
+    const auto plan = xferBenchConfig::iterationPlan(block_size);
+    uint64_t total = 0;
+    for (const auto &list : lists) {
+        const uint64_t request_bytes = (list.size() / plan.descriptor_depth) * block_size;
+        total += static_cast<uint64_t>(plan.warmup_iter + plan.num_iter) * request_bytes;
+    }
+    return total;
+}
+
+static void
+printEfaCheck(xferBenchWorker &worker,
+              const xferBenchEfa::snapshot_t &before,
+              const std::vector<std::vector<xferBenchIOV>> &lists,
+              size_t block_size) {
+    const auto d = xferBenchEfa::diff(before, xferBenchEfa::read());
+    std::cout << xferBenchEfa::describe(d,
+                                        worker.isInitiator(),
+                                        xferBenchConfig::op_type == XFERBENCH_OP_WRITE,
+                                        rowPayload(lists, block_size))
+              << std::endl;
+}
+
 static int processBatchSizes(xferBenchWorker &worker,
                              std::vector<std::vector<xferBenchIOV>> &iov_lists,
                              size_t block_size, int num_threads) {
@@ -131,9 +158,15 @@ static int processBatchSizes(xferBenchWorker &worker,
 
         for (int repeat = 0; !worker.signaled() && repeat < xferBenchConfig::batch_repeat;
              ++repeat) {
+            // Before the IOV exchange: the initiator starts transferring as soon as it ends.
+            const auto efa_before =
+                xferBenchConfig::efa_check ? xferBenchEfa::read() : xferBenchEfa::snapshot_t{};
             if (worker.isTarget()) {
                 worker.exchangeIOV(local_trans_lists, block_size);
                 worker.poll(block_size);
+                if (xferBenchConfig::efa_check) {
+                    printEfaCheck(worker, efa_before, local_trans_lists, block_size);
+                }
 
                 if (!worker.validateTransfer(false, local_trans_lists, local_trans_lists)) {
                     return EXIT_FAILURE;
@@ -158,6 +191,9 @@ static int processBatchSizes(xferBenchWorker &worker,
 
                 xferBenchUtils::printStats(
                     false, block_size, batch_size, std::get<xferBenchStats>(result));
+                if (xferBenchConfig::efa_check) {
+                    printEfaCheck(worker, efa_before, local_trans_lists, block_size);
+                }
             }
         }
     }
