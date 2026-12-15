@@ -629,6 +629,7 @@ boundaries, large blocks with multiple workers, and phase warning behavior.
 --num_target_dev NUM       # Number of devices in target processes (default: 1)
 --enable_pt                # Enable progress thread (only used with nixl worker)
 --progress_threads NUM     # Number of progress threads (default: 0)
+--pthr_delay_us US         # Progress thread delay between polls in us, needs --enable_pt (default: 0)
 --enable_vmm               # Enable VMM memory allocation for VRAM buffers
 --vmm_gdr_capable BOOL     # Set gpuDirectRDMACapable for non-localized VMM(default: true)
 --use_localized DOMAIN     # VMM locality: -1 disabled, 0 domain 0, 1 domain 1; requires --enable_vmm
@@ -743,6 +744,15 @@ NEURON_RT_MAP_HBM=1 NEURON_LOGICAL_NC_CONFIG=1 FI_EFA_USE_DEVICE_RDMA=1 nixlbenc
                                     # 0 signals using the random_device for the seed
 
 ```
+
+Network backends take `--randomize_location_mode blockaligned` too, with the nixl worker. Each
+side then places the blocks of a request at distinct random block-aligned offsets anywhere in its
+buffer, as a paged KV cache scatters its pages over its pool, instead of at consecutive offsets.
+The two sides draw different offsets, and `--check_consistency` checks the blocks where they
+land. A request with more blocks than the buffer holds reuses blocks. A nonzero
+`--randomize_location_mode_seed` repeats the offsets of an earlier run. With 0 each process draws
+its own seed: the initiator prints its seed in the configuration table and the target at start-up.
+`bytealigned` stays storage only.
 
 #### Backend-Specific Options
 

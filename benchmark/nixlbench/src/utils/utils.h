@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <optional>
+#include <random>
 #include <nixl_types.h>
 #include <toml++/toml.hpp>
 #include <utils/common/nixl_time.h>
@@ -219,6 +220,7 @@ public:
     static int num_threads;
     static bool enable_pt;
     static size_t progress_threads;
+    static uint64_t pthr_delay_us;
     static std::string device_list;
     static std::string etcd_endpoints;
     static int etcd_barrier_poll_ms;
@@ -519,6 +521,11 @@ public:
     printStatsHeader();
     static void
     printStats(bool is_target, size_t block_size, size_t batch_size, xferBenchStats stats);
+
+    // count indices below n_blocks, drawn uniformly without replacement while count <= n_blocks.
+    // Past that, each further n_blocks indices are a new draw over the whole buffer.
+    static std::vector<size_t>
+    randomBlockIndices(size_t n_blocks, size_t count, std::mt19937_64 &rng);
 };
 
 #endif
