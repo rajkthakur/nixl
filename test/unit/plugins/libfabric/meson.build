@@ -65,3 +65,10 @@ if get_option('buildtype') != 'release'
 
     test('libfabric_cq_error_test', libfabric_cq_error_test, timeout: 120)
 endif
+
+readelf = find_program('readelf', required: false)
+if cuda_dep.found() and not rocm_dep.found() and 'LIBFABRIC' not in static_plugins and readelf.found()
+    test('libfabric_cuda_not_linked_test',
+         find_program('libfabric_cuda_not_linked_test.sh'),
+         args: [readelf, libfabric_backend_lib])
+endif

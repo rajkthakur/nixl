@@ -47,7 +47,7 @@ if rocm_dep.found()
     libfabric_compile_flags += ['-DHAVE_CUDA']
     libfabric_gpu_abi_deps += [rocm_dep]
 elif cuda_dep.found()
-    libfabric_plugin_deps += [cuda_dep]
+    libfabric_plugin_deps += [cuda_dep.partial_dependency(includes: true, compile_args: true)]
     libfabric_compile_flags += ['-DHAVE_CUDA']
     libfabric_gpu_abi_deps += [cuda_dep]
 endif
