@@ -27,6 +27,11 @@ The Libfabric plugin provides a high-performance RDMA communication backend with
 - **numa**
   - numa (libnuma-dev on Debian/Ubuntu or libnuma-devel on RPM-based systems) is required for supporting DRAM_SEG memory type NUMA-aware rail selection (for imposing NUMA-aware bandwidth limitation). Suggested version: 2.0.18 or newer.
 
+### Optional Dependencies
+
+- **CUDA**
+  - A build that finds CUDA supports VRAM_SEG on NVIDIA GPUs. The plugin does not link libcuda or libcudart: it opens `libcuda.so.1` and `libcudart.so.<CUDA major version>` with `dlopen()` at its first CUDA call, which it makes only when topology discovery has found NVIDIA GPUs. The same plugin binary loads on hosts without the NVIDIA driver, such as AWS Trainium instances.
+
 ### Network Hardware Requirements
 
 Validated compatibility with:

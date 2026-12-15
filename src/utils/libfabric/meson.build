@@ -83,7 +83,9 @@ if rocm_dep.found()
     libfabric_utils_deps += [rocm_dep]
     libfabric_utils_cpp_args += ['-DHAVE_CUDA']
 elif cuda_dep.found()
-    libfabric_utils_deps += [cuda_dep]
+    # Headers only: libfabric_cuda_loader.cpp opens libcuda and libcudart at run time.
+    libfabric_utils_deps += [cuda_dep.partial_dependency(includes: true, compile_args: true), dl_dep]
+    libfabric_utils_sources += ['libfabric_cuda_loader.cpp']
     libfabric_utils_cpp_args += ['-DHAVE_CUDA']
     # Both arms define HAVE_CUDA, and this marks a CUDA build for the translation unit
     # that calls the CUDA driver API (libfabric_cuda_dmabuf.cpp).
