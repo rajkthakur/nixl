@@ -263,6 +263,8 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
     LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
     NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
 
+    initNeuronVramRails(custom_params);
+
     // load from config or compute bandwidth limit per NUMA node
     // then from that deduce rail count limit
     // finally choose appropriate rail selection policy:
@@ -365,6 +367,46 @@ nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
         }
     }
     return NIXL_SUCCESS;
+}
+
+void
+nixlLibfabricRailManager::initNeuronVramRails(const nixl_b_params_t &custom_params) {
+    neuronVramRails_.clear();
+    if (runtime_ != FI_HMEM_NEURON) {
+        return;
+    }
+    size_t all_rails = 0;
+    LibfabricUtils::getCustomIntParam(custom_params, "neuron_all_rails", all_rails);
+    size_t rail_count = 1;
+    LibfabricUtils::getCustomIntParam(custom_params, "neuron_rails", rail_count);
+    if (rail_count == 0) {
+        NIXL_WARN << "Invalid neuron_rails value 0: expecting at least 1, using 1";
+        rail_count = 1;
+    }
+    if (all_rails != 0 || rail_count > rails_.size()) {
+        rail_count = rails_.size();
+    }
+    if (rail_count == 1) {
+        return;
+    }
+
+    neuronVramRails_.resize(rails_.size());
+    for (size_t rail_id = 0; rail_id < rails_.size(); ++rail_id) {
+        std::vector<size_t> &selection = neuronVramRails_[rail_id];
+        selection.reserve(rail_count);
+        for (const std::string &device :
+             topology->getDevicesByDistance(rails_[rail_id]->device_name)) {
+            if (selection.size() == rail_count) {
+                break;
+            }
+            if (const auto it = efa_device_to_rail_map.find(device);
+                it != efa_device_to_rail_map.end()) {
+                selection.push_back(it->second);
+            }
+        }
+    }
+    NIXL_INFO << "Neuron VRAM_SEG registrations select " << rail_count << " of " << rails_.size()
+              << " rails: the attached EFA device and the devices nearest to it";
 }
 
 nixl_status_t
@@ -863,6 +905,11 @@ nixlLibfabricRailManager::selectRailsForMemory(void *mem_addr,
             NIXL_ERROR << "No valid rail mapping found for device PCI " << device_pci_bus_id
                        << " (checked " << device_efa_devices.size() << " EFA devices)";
             return {};
+        }
+
+        // a Neuron device's attached EFA device, extended by neuron_rails or neuron_all_rails
+        if (device_rails.size() == 1 && device_rails.front() < neuronVramRails_.size()) {
+            device_rails = neuronVramRails_[device_rails.front()];
         }
 
         NIXL_DEBUG << "VRAM memory " << mem_addr << " on device PCI " << device_pci_bus_id
