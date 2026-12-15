@@ -150,6 +150,9 @@ rails are selected from adjacent NUMA nodes, according to NUMA distance (i.e. ra
 nodes are selected first), while keeping the same effort to avoid saturating topmost PCIe bridges
 - If user override exceeds total capacity of all EFA devices on the machine, then all rails will be
 used for DRAM_SEG memory type
+- If the EFA devices report no PCIe link speed, no limit is computed and all rails are used for
+DRAM_SEG memory type; a user override is not supported there and is ignored with a warning (hwloc
+reports link speed 0 for the EFA devices of trn1.32xlarge, trn2.48xlarge and p4d.24xlarge)
 
 ### Summary
 

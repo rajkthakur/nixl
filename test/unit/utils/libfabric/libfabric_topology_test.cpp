@@ -22,9 +22,13 @@
 #include "common/nixl_log.h"
 #include "gpu_utils.h"
 
+#include "absl/log/log_sink.h"
+#include "absl/log/log_sink_registry.h"
+
 #include <cmath>
 #include <cassert>
 #include <optional>
+#include <mutex>
 #include <thread>
 #include <bitset>
 #include <algorithm>
@@ -212,7 +216,25 @@ static TopologyInfo topologies[] = {
      .numa_capacity = 0, // topmost switch/bridge on c5 report link speed 0
      .numa_rail_count = 1, // should default to all rails, which is 1
      .test_scenarios = {{false, 0}, {true, 50}, {true, 100}, {true, 200}},
-     .rail_partition = {{{0}}, {{0}}}} // pretending single switch in each node, both using rail 0
+     .rail_partition = {{{0}}, {{0}}}}, // pretending single switch in each node, both using rail 0
+
+    //
+    // Trn-series
+    //
+
+    // trn2.48xl instance type
+    {.enable = true,
+     .instance_type = "trn2.48xl",
+     .topo_file = "trn2.48xl-topo.xml",
+     .numa_node_count = 2,
+     .nic_count = 16,
+     .nic_line_speed = 200,
+     .nic_upstream_link_speed = 0, // trn2 EFA devices report link speed 0
+     .switch_count = 4, // 4 switches per numa node
+     .numa_capacity = 63, // 4 topmost switches with 15.75 GB/s link speed
+     .numa_rail_count = 16, // should default to all rails, which is 16
+     .test_scenarios = {{false, 0}, {true, 200}, {true, 800}},
+     .rail_partition = {{{0, 1, 2, 3, 4, 5, 6, 7}}, {{8, 9, 10, 11, 12, 13, 14, 15}}}}
 
     // end of list
 };
@@ -514,6 +536,10 @@ testNumaDramRailSelectionPolicy(const TopologyInfo &topology_info,
 static int
 testNumaDramRailSelectionPolicy(const char *instance_type);
 
+// test the warnings DRAM_SEG rail selection logs when the NICs report no PCIe link speed
+static int
+testUnknownLinkSpeedWarnings();
+
 // test Neuron topology loading (verifies the Neuron/EFA preflight in
 // nixlLibfabricTopology::discoverTopology()). Loads the given lstopo XML and
 // verifies the discovered Neuron accelerator count and EFA NIC count match
@@ -593,6 +619,11 @@ main(int argc, char *argv[]) {
 
     // test for actual rail selection policy
     res = testNumaDramRailSelectionPolicy();
+    if (res != 0) {
+        return res;
+    }
+
+    res = testUnknownLinkSpeedWarnings();
     if (res != 0) {
         return res;
     }
@@ -1460,7 +1491,7 @@ validateRailSelection(const std::vector<size_t> &selected_rails,
         curr_topology->nic_line_speed ? bandwidth / curr_topology->nic_line_speed : 1;
     expected_rail_count = std::max(1ul, expected_rail_count);
     expected_rail_count = std::min(curr_topology->nic_count, expected_rail_count);
-    if (curr_topology->numa_capacity == 0) {
+    if (curr_topology->numa_capacity == 0 || curr_topology->nic_upstream_link_speed == 0) {
         expected_rail_count = curr_topology->nic_count;
     }
     if (rail_count != expected_rail_count) {
@@ -1679,6 +1710,92 @@ testNumaDramRailSelectionPolicy(const char *instance_type) {
     }
     NIXL_ERROR << "Could not find topology spec for instance type " << instance_type;
     return 2;
+}
+
+// Collects the WARNING and ERROR messages logged while it exists.
+class warningCollector : public absl::LogSink {
+public:
+    warningCollector() {
+        absl::AddLogSink(this);
+    }
+
+    ~warningCollector() override {
+        absl::RemoveLogSink(this);
+    }
+
+    warningCollector(const warningCollector &) = delete;
+    warningCollector &
+    operator=(const warningCollector &) = delete;
+
+    void
+    Send(const absl::LogEntry &entry) override {
+        if (entry.log_severity() >= absl::LogSeverity::kWarning) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            messages_.emplace_back(entry.text_message());
+        }
+    }
+
+    [[nodiscard]] std::vector<std::string>
+    messages() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return messages_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::string> messages_;
+};
+
+int
+testUnknownLinkSpeedWarnings() {
+    NIXL_INFO << "=== Testing DRAM_SEG rail selection warnings for NICs without link speed ===";
+    unsetenv("NIXL_LIBFABRIC_MAX_BW_PER_DRAM_SEG");
+    for (const TopologyInfo &topology_info : topologies) {
+        if (!topology_info.enable || topology_info.nic_count < 2 ||
+            topology_info.nic_upstream_link_speed != 0) {
+            continue;
+        }
+        curr_topology = &topology_info;
+        setTesting();
+        setenv("HWLOC_XMLFILE", topology_info.topo_file, 1);
+        for (const bool override_bandwidth : {false, true}) {
+            nixl_b_params_t params;
+            if (override_bandwidth) {
+                params["max_bw_per_dram_seg"] = "200";
+            }
+            nixlLibfabricRailManager rail_manager(0);
+            warningCollector collector;
+            if (rail_manager.init(params) != NIXL_SUCCESS) {
+                NIXL_ERROR << "Failed to initialize rail manager on "
+                           << topology_info.instance_type;
+                return 1;
+            }
+            const std::vector<std::string> warnings = collector.messages();
+            const auto count = [&warnings](const char *text) {
+                return std::count_if(warnings.begin(), warnings.end(), [text](const auto &w) {
+                    return w.find(text) != std::string::npos;
+                });
+            };
+            if (count("Could not deduce average EFA device upstream link bandwidth") != 0 ||
+                count("due to previous errors") != 0 ||
+                count("max_bw_per_dram_seg") != (override_bandwidth ? 1 : 0)) {
+                NIXL_ERROR << "Expected no link-speed warning and "
+                           << (override_bandwidth ? "one" : "no")
+                           << " max_bw_per_dram_seg warning on " << topology_info.instance_type
+                           << ", got:";
+                for (const std::string &warning : warnings) {
+                    NIXL_ERROR << "   " << warning;
+                }
+                return 2;
+            }
+        }
+        clearTesting();
+        unsetenv("HWLOC_XMLFILE");
+        curr_topology = nullptr;
+        NIXL_INFO << "   SUCCESS: " << topology_info.instance_type
+                  << " warns only when max_bw_per_dram_seg is set";
+    }
+    return 0;
 }
 
 int
