@@ -219,6 +219,7 @@ public:
     static int num_threads;
     static bool enable_pt;
     static size_t progress_threads;
+    static uint64_t pthr_delay_us;
     static std::string device_list;
     static std::string etcd_endpoints;
     static int etcd_barrier_poll_ms;
